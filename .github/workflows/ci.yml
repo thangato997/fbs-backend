@@ -1,0 +1,34 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  ci:
+    name: Backend CI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Skip CI until BE-01 initializes pom.xml
+        if: ${{ hashFiles('pom.xml') == '' }}
+        run: echo "pom.xml not found yet (waiting for BE-01). Skipping Maven verify."
+
+      - name: Setup Java 21
+        if: ${{ hashFiles('pom.xml') != '' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'maven'
+
+      - name: Run Maven verify
+        if: ${{ hashFiles('pom.xml') != '' }}
+        run: mvn -B verify
