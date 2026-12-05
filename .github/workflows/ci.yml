@@ -17,18 +17,17 @@ jobs:
         with:
           submodules: false
 
-      - name: Skip CI until BE-01 initializes pom.xml
-        if: ${{ hashFiles('pom.xml') == '' }}
-        run: echo "pom.xml not found yet (waiting for BE-01). Skipping Maven verify."
+      - name: Skip CI until BE-01 initializes package.json
+        if: ${{ hashFiles('package.json') == '' }}
+        run: echo "package.json not found yet (waiting for BE-01). Skipping CI."
 
-      - name: Setup Java 21
-        if: ${{ hashFiles('pom.xml') != '' }}
-        uses: actions/setup-java@v4
+      - name: Setup Node.js 26
+        if: ${{ hashFiles('package.json') != '' }}
+        uses: actions/setup-node@v4
         with:
-          distribution: 'temurin'
-          java-version: '21'
-          cache: 'maven'
+          node-version: '26'
+          cache: 'npm'
 
-      - name: Run Maven verify
-        if: ${{ hashFiles('pom.xml') != '' }}
-        run: mvn -B verify
+      - name: Install dependencies, lint, typecheck, test, and build
+        if: ${{ hashFiles('package.json') != '' }}
+        run: npm ci && npm run lint && npm run typecheck && npm test && npm run build
