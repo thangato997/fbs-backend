@@ -1,23 +1,28 @@
 services:
-  postgres:
-    image: postgres:16-alpine
-    container_name: fbs-postgres
+  mysql:
+    image: mysql:8.0
+    container_name: fbs-mysql
     restart: unless-stopped
+    command:
+      - --default-time-zone=+00:00
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-fbs_db}
-      POSTGRES_USER: ${POSTGRES_USER:-fbs_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fbs_pass}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_pass}
+      MYSQL_DATABASE: ${DB_NAME:-fbs_db}
+      MYSQL_USER: ${DB_USER:-fbs_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-fbs_pass}
       TZ: UTC
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${DB_PORT:-3306}:3306"
     volumes:
-      - fbs_postgres_data:/var/lib/postgresql/data
+      - fbs_mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-fbs_user} -d $${POSTGRES_DB:-fbs_db}"]
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u$$MYSQL_USER -p$$MYSQL_PASSWORD"]
       interval: 5s
       timeout: 5s
       retries: 10
-      start_period: 5s
+      start_period: 10s
 
   redis:
     image: redis:7-alpine
@@ -54,6 +59,6 @@ services:
       start_period: 3s
 
 volumes:
-  fbs_postgres_data:
+  fbs_mysql_data:
   fbs_redis_data:
   fbs_mailpit_data:
