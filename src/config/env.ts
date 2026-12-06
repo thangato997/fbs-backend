@@ -5,6 +5,8 @@ dotenv.config({ quiet: true });
 
 const DEV_DEFAULT_ENCRYPTION_KEY =
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const DEV_DEFAULT_JWT_ACCESS_SECRET = 'dev-fbs-jwt-access-secret-change-in-production-32chars';
+const DEV_DEFAULT_JWT_REFRESH_SECRET = 'dev-fbs-jwt-refresh-secret-change-in-production-32chars';
 
 const envSchema = z
   .object({
@@ -26,6 +28,11 @@ const envSchema = z
       .string()
       .regex(/^[0-9a-fA-F]{64}$/, 'ENCRYPTION_KEY must be a 64-character hex string (32 bytes)')
       .default(DEV_DEFAULT_ENCRYPTION_KEY),
+    JWT_ACCESS_SECRET: z.string().min(16).default(DEV_DEFAULT_JWT_ACCESS_SECRET),
+    JWT_REFRESH_SECRET: z.string().min(16).default(DEV_DEFAULT_JWT_REFRESH_SECRET),
+    JWT_ACCESS_EXPIRES_IN: z.coerce.number().int().min(60).default(3600),
+    JWT_REFRESH_EXPIRES_IN: z.coerce.number().int().min(300).default(604800),
+    BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(10),
   })
   .superRefine((val, ctx) => {
     if (val.NODE_ENV === 'production') {
@@ -41,6 +48,27 @@ const envSchema = z
           code: z.ZodIssueCode.custom,
           path: ['DB_PASSWORD'],
           message: 'Production must set an explicit non-default DB_PASSWORD',
+        });
+      }
+      if (val.JWT_ACCESS_SECRET === DEV_DEFAULT_JWT_ACCESS_SECRET || val.JWT_ACCESS_SECRET.length < 32) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['JWT_ACCESS_SECRET'],
+          message: 'Production must set a non-default JWT_ACCESS_SECRET (>= 32 chars)',
+        });
+      }
+      if (val.JWT_REFRESH_SECRET === DEV_DEFAULT_JWT_REFRESH_SECRET || val.JWT_REFRESH_SECRET.length < 32) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['JWT_REFRESH_SECRET'],
+          message: 'Production must set a non-default JWT_REFRESH_SECRET (>= 32 chars)',
+        });
+      }
+      if (val.JWT_ACCESS_SECRET === val.JWT_REFRESH_SECRET) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['JWT_REFRESH_SECRET'],
+          message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET',
         });
       }
     }

@@ -1,3 +1,43 @@
-import { Router } from 'express';
+import { type NextFunction, type Request, type Response, Router } from 'express';
+import { UserRole } from '../../database/models/User.model.js';
+import { requireRoles } from '../../middlewares/auth.js';
 
 export const adminRouter = Router();
+
+const allAdminRoles = requireRoles(UserRole.CS_STAFF, UserRole.OPS_ADMIN, UserRole.SUPER_ADMIN);
+const opsOrSuperAdmin = requireRoles(UserRole.OPS_ADMIN, UserRole.SUPER_ADMIN);
+const superAdminOnly = requireRoles(UserRole.SUPER_ADMIN);
+
+function catalogRbac(req: Request, res: Response, next: NextFunction): void {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    allAdminRoles(req, res, next);
+    return;
+  }
+  opsOrSuperAdmin(req, res, next);
+}
+
+function flightsRbac(req: Request, res: Response, next: NextFunction): void {
+  if (req.method === 'POST' && /^\/\d+\/irops-notify\/?$/.test(req.path)) {
+    allAdminRoles(req, res, next);
+    return;
+  }
+  catalogRbac(req, res, next);
+}
+
+// Baseline guard: only admin/staff roles may access any /admin/* route
+adminRouter.use(allAdminRoles);
+
+// Bảng 3 RBAC Matrix route-level guards
+adminRouter.use('/dashboard', allAdminRoles);
+adminRouter.use('/bookings', allAdminRoles);
+adminRouter.use('/refund-exchange-requests', allAdminRoles);
+
+adminRouter.use('/airlines', catalogRbac);
+adminRouter.use('/airports', catalogRbac);
+adminRouter.use('/aircrafts', catalogRbac);
+adminRouter.use('/flights', flightsRbac);
+adminRouter.use('/vouchers', catalogRbac);
+
+adminRouter.use('/reports', superAdminOnly);
+adminRouter.use('/users', superAdminOnly);
+adminRouter.use('/settings', superAdminOnly);
