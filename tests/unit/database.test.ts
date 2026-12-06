@@ -1,4 +1,4 @@
-import { QueryTypes, type Options, type Transaction } from 'sequelize';
+import { Op, QueryTypes, type Options, type Transaction } from 'sequelize';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseEnv } from '../../src/config/env.js';
 import {
@@ -190,7 +190,15 @@ describe('repositories & atomic helpers', () => {
     expect(findAllSpy).toHaveBeenCalledTimes(1);
     const callArg = findAllSpy.mock.calls[0]?.[0];
     expect(callArg?.limit).toBe(50);
-    expect(JSON.stringify(callArg?.where)).toContain('SG\\\\_N\\\\%');
+    const whereObj = callArg?.where as Record<
+      symbol,
+      Array<Record<string, Record<symbol, string>>>
+    >;
+    expect(whereObj[Op.or]).toEqual([
+      { codeIata: { [Op.like]: 'SG\\_N\\%%' } },
+      { cityName: { [Op.like]: '%sg\\_n\\%%' } },
+      { airportName: { [Op.like]: '%sg\\_n\\%%' } },
+    ]);
   });
 
   it('AuthTokenRepository.findActiveByUserAndType scopes active tokens by userId and tokenType', async () => {
