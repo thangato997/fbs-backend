@@ -5,6 +5,8 @@ import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.js';
 import { env } from '../../src/config/env.js';
+import { logger } from '../../src/config/logger.js';
+import { redis } from '../../src/config/redis.js';
 import {
   AuthTokenType,
   authTokenRepository,
@@ -15,6 +17,7 @@ import {
   userRepository,
 } from '../../src/database/index.js';
 import { jwtService } from '../../src/modules/auth/jwt.service.js';
+import { mailService } from '../../src/modules/common/mail.service.js';
 
 interface MockUserRecord {
   id: number;
@@ -43,6 +46,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
   const app = createApp();
   let users: MockUserRecord[] = [];
   let tokens: MockTokenRecord[] = [];
+  let redisStore = new Map<string, number>();
   let nextUserId = 1;
   let nextTokenId = 1;
 
@@ -50,8 +54,32 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
     vi.restoreAllMocks();
     users = [];
     tokens = [];
+    redisStore = new Map<string, number>();
     nextUserId = 1;
     nextTokenId = 1;
+
+    vi.spyOn(redis, 'incr').mockImplementation(async (key: string | Buffer) => {
+      const k = String(key);
+      const next = (redisStore.get(k) ?? 0) + 1;
+      redisStore.set(k, next);
+      return next;
+    });
+    vi.spyOn(redis, 'expire').mockResolvedValue(1);
+    vi.spyOn(redis, 'get').mockImplementation(async (key: string | Buffer) => {
+      const val = redisStore.get(String(key));
+      return val !== undefined ? String(val) : null;
+    });
+    vi.spyOn(redis, 'del').mockImplementation((async (...keys: unknown[]) => {
+      let deleted = 0;
+      for (const k of keys.flat()) {
+        if (redisStore.delete(String(k))) {
+          deleted += 1;
+        }
+      }
+      return deleted;
+    }) as typeof redis.del);
+
+    vi.spyOn(mailService, 'sendOtpEmail').mockResolvedValue(true);
 
     vi.spyOn(sequelize, 'transaction').mockImplementation((async (
       ...args: unknown[]
@@ -140,10 +168,27 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       return 1;
     });
 
+    vi.spyOn(authTokenRepository, 'findActiveByUserAndType').mockImplementation(
+      async (userId, tokenType) => {
+        const now = Date.now();
+        return tokens.filter(
+          (t) =>
+            t.userId === Number(userId) &&
+            t.tokenType === tokenType &&
+            t.usedAt === null &&
+            t.revokedAt === null &&
+            t.expiresAt.getTime() > now,
+        ) as never;
+      },
+    );
+
     vi.spyOn(authTokenRepository, 'findOne').mockImplementation(async (where) => {
-      const w = where as { tokenHash?: string; tokenType?: AuthTokenType };
+      const w = where as { userId?: number; tokenHash?: string; tokenType?: AuthTokenType };
       const found = tokens.find(
-        (t) => t.tokenHash === w.tokenHash && t.tokenType === w.tokenType,
+        (t) =>
+          (w.userId === undefined || t.userId === Number(w.userId)) &&
+          t.tokenHash === w.tokenHash &&
+          t.tokenType === w.tokenType,
       );
       return (found as never) ?? null;
     });
@@ -183,7 +228,9 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
   }
 
   describe('POST /api/v1/auth/register', () => {
-    it('registers a new member, hashes password with bcrypt, stores OTP hash, and returns 201', async () => {
+    it('registers a new member, hashes password with bcrypt, stores OTP hash, sends email, logs dev OTP, and returns 201', async () => {
+      const loggerSpy = vi.spyOn(logger, 'info');
+
       const res = await request(app).post('/api/v1/auth/register').send({
         email: 'NewUser@Example.com',
         phone: '0909888684',
@@ -194,9 +241,9 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(res.status).toBe(201);
       expect(res.body.success).toBe(true);
       expect(res.body.data).toMatchObject({
-        identifier: '0909888684',
-        maskedDestination: '0909***684',
-        channel: 'SMS',
+        identifier: 'newuser@example.com',
+        maskedDestination: 'ne***@example.com',
+        channel: 'EMAIL',
         otpExpiresInSeconds: 180,
         maxAttemptsPerHour: 5,
         attemptsRemainingInHour: 4,
@@ -212,6 +259,19 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
 
       expect(tokens).toHaveLength(1);
       expect(tokens[0]!.tokenType).toBe(AuthTokenType.OTP_VERIFY);
+
+      expect(mailService.sendOtpEmail).toHaveBeenCalledTimes(1);
+      const [sentTo, sentOtp] = (mailService.sendOtpEmail as ReturnType<typeof vi.fn>).mock.calls[0] as [
+        string,
+        string,
+        number,
+      ];
+      expect(sentTo).toBe('newuser@example.com');
+      expect(sentOtp).toMatch(/^\d{6}$/);
+      expect(loggerSpy).toHaveBeenCalledWith(
+        { email: 'newuser@example.com' },
+        `[DEV OTP] Verification code for newuser@example.com: ${sentOtp}`,
+      );
     });
 
     it('rejects duplicate email with 400 VALIDATION_FAILED', async () => {
@@ -348,7 +408,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       });
 
       expect(regRes.status).toBe(201);
-      expect(regRes.body.data.identifier).toBe('0909888684');
+      expect(regRes.body.data.identifier).toBe('vnphone@example.com');
       expect(users[0]!.phone).toBe('0909888684');
 
       users[0]!.status = UserStatus.ACTIVE;
@@ -408,6 +468,9 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       });
       expect(pendingRes.status).toBe(401);
       expect(pendingRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(pendingRes.body.error.details).toEqual([
+        { field: 'status', reason: 'Account is pending OTP verification.' },
+      ]);
 
       const disabledRes = await request(app).post('/api/v1/auth/login').send({
         identifier: 'disabled@example.com',
@@ -536,6 +599,129 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
 
       expect(res.status).toBe(401);
       expect(res.body.error.code).toBe('TOKEN_EXPIRED');
+    });
+  });
+
+  describe('OTP Email Verification & Rate Limit (BE-04-1)', () => {
+    it('verifies valid 6-digit OTP within 3 minutes, activates user, invalidates OTP, and returns AuthTokenData', async () => {
+      const regRes = await request(app).post('/api/v1/auth/register').send({
+        email: 'otp.user@example.com',
+        phone: '0909555666',
+        fullName: 'OTP User',
+        password: 'Password@123',
+      });
+      expect(regRes.status).toBe(201);
+      expect(users[0]!.status).toBe(UserStatus.PENDING_VERIFY);
+
+      const sentOtp = (mailService.sendOtpEmail as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string;
+
+      const verifyRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'otp.user@example.com',
+        otpCode: sentOtp,
+      });
+
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.success).toBe(true);
+      expect(verifyRes.body.data.accessToken).toBeTruthy();
+      expect(verifyRes.body.data.refreshToken).toBeTruthy();
+      expect(verifyRes.body.data.tokenType).toBe('Bearer');
+      expect(verifyRes.body.data.user.status).toBe(UserStatus.ACTIVE);
+      expect(users[0]!.status).toBe(UserStatus.ACTIVE);
+
+      // OTP token is marked used & revoked
+      const otpToken = tokens.find((t) => t.tokenType === AuthTokenType.OTP_VERIFY)!;
+      expect(otpToken.usedAt).not.toBeNull();
+      expect(otpToken.revokedAt).not.toBeNull();
+
+      // Reusing the same OTP must fail with 400
+      const reuseRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'otp.user@example.com',
+        otpCode: sentOtp,
+      });
+      expect(reuseRes.status).toBe(400);
+
+      // Activated user can now log in
+      const loginRes = await request(app).post('/api/v1/auth/login').send({
+        identifier: 'otp.user@example.com',
+        password: 'Password@123',
+      });
+      expect(loginRes.status).toBe(200);
+    });
+
+    it('rejects wrong or expired OTP with 400', async () => {
+      await request(app).post('/api/v1/auth/register').send({
+        email: 'expired.otp@example.com',
+        phone: '0909777888',
+        fullName: 'Expired OTP',
+        password: 'Password@123',
+      });
+
+      const sentOtp = (mailService.sendOtpEmail as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string;
+      const wrongOtp = sentOtp === '111111' ? '222222' : '111111';
+
+      const wrongRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'expired.otp@example.com',
+        otpCode: wrongOtp,
+      });
+      expect(wrongRes.status).toBe(400);
+      expect(wrongRes.body.error.code).toBe('VALIDATION_FAILED');
+      expect(users[0]!.status).toBe(UserStatus.PENDING_VERIFY);
+
+      // Expire the stored OTP token
+      tokens[0]!.expiresAt = new Date(Date.now() - 1000);
+      const expiredRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'expired.otp@example.com',
+        otpCode: sentOtp,
+      });
+      expect(expiredRes.status).toBe(400);
+      expect(expiredRes.body.error.code).toBe('TOKEN_EXPIRED');
+    });
+
+    it('returns HTTP 429 RATE_LIMIT_EXCEEDED on 6th OTP send request within 1 hour', async () => {
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await request(app).post('/api/v1/auth/register').send({
+          email: 'ratelimit@example.com',
+          phone: `090900000${i}`,
+          fullName: 'Rate Limit User',
+          password: 'Password@123',
+        });
+        expect(res.status).not.toBe(429);
+      }
+
+      const sixthRes = await request(app).post('/api/v1/auth/register').send({
+        email: 'ratelimit@example.com',
+        phone: '0909000006',
+        fullName: 'Rate Limit User',
+        password: 'Password@123',
+      });
+
+      expect(sixthRes.status).toBe(429);
+      expect(sixthRes.body.success).toBe(false);
+      expect(sixthRes.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+    });
+
+    it('returns HTTP 429 RATE_LIMIT_EXCEEDED after 5 failed verify-otp attempts', async () => {
+      await request(app).post('/api/v1/auth/register').send({
+        email: 'verify.limit@example.com',
+        phone: '0909333444',
+        fullName: 'Verify Limit',
+        password: 'Password@123',
+      });
+
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await request(app).post('/api/v1/auth/verify-otp').send({
+          identifier: 'verify.limit@example.com',
+          otpCode: '000000',
+        });
+        expect(res.status).toBe(400);
+      }
+
+      const sixthRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'verify.limit@example.com',
+        otpCode: '000000',
+      });
+      expect(sixthRes.status).toBe(429);
+      expect(sixthRes.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
     });
   });
 });

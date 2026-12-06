@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { Op, Transaction, UniqueConstraintError } from 'sequelize';
 import { env } from '../../config/env.js';
+import { logger } from '../../config/logger.js';
+import { redis } from '../../config/redis.js';
 import {
   AuthTokenType,
   authTokenRepository,
@@ -13,11 +15,13 @@ import {
   userRepository,
 } from '../../database/index.js';
 import { AppError } from '../common/apiResponse.js';
+import { mailService } from '../common/mail.service.js';
 import {
   type LoginInput,
   normalizeVietnamesePhone,
   type RefreshInput,
   type RegisterInput,
+  type VerifyOtpInput,
 } from './auth.schema.js';
 import { jwtService } from './jwt.service.js';
 
@@ -26,6 +30,9 @@ const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
 const OTP_TTL_SECONDS = 180;
 const OTP_RESEND_SECONDS = 60;
 const OTP_MAX_ATTEMPTS_PER_HOUR = 5;
+const OTP_RATE_LIMIT_WINDOW_SECONDS = 3600;
+const OTP_VERIFY_MAX_ATTEMPTS = 5;
+const OTP_VERIFY_WINDOW_SECONDS = 900;
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync('DummyPassword@123!', env.BCRYPT_ROUNDS);
 
 export interface UserSummaryDto {
@@ -69,18 +76,91 @@ function toUserSummary(user: User): UserSummaryDto {
   };
 }
 
-function maskPhone(phone: string): string {
-  if (phone.length <= 6) {
-    return `${phone.slice(0, 2)}***`;
+function maskEmail(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!local || !domain) {
+    return '***';
   }
-  return `${phone.slice(0, 4)}***${phone.slice(-3)}`;
+  const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }
 
 export class AuthService {
+  private async consumeOtpSendQuota(identifier: string): Promise<number> {
+    const key = `otp_limit:${identifier}`;
+    let attempts = 1;
+    try {
+      attempts = await redis.incr(key);
+      if (attempts === 1) {
+        await redis.expire(key, OTP_RATE_LIMIT_WINDOW_SECONDS);
+      }
+    } catch (error) {
+      logger.warn({ err: error, key }, 'Redis unavailable for OTP rate limiting; skipping check');
+      return OTP_MAX_ATTEMPTS_PER_HOUR - 1;
+    }
+
+    if (attempts > OTP_MAX_ATTEMPTS_PER_HOUR) {
+      throw new AppError({
+        statusCode: 429,
+        code: 'RATE_LIMIT_EXCEEDED',
+      });
+    }
+
+    return Math.max(0, OTP_MAX_ATTEMPTS_PER_HOUR - attempts);
+  }
+
+  private async ensureVerifyOtpWithinLimit(identifier: string): Promise<void> {
+    const key = `otp_verify_limit:${identifier}`;
+    try {
+      const rawCount = await redis.get(key);
+      if (rawCount !== null && Number(rawCount) >= OTP_VERIFY_MAX_ATTEMPTS) {
+        throw new AppError({
+          statusCode: 429,
+          code: 'RATE_LIMIT_EXCEEDED',
+        });
+      }
+    } catch (error) {
+      if (error instanceof AppError) {
+        throw error;
+      }
+      logger.warn({ err: error, key }, 'Redis unavailable for OTP verify rate limit check');
+    }
+  }
+
+  private async recordVerifyOtpFailure(identifier: string): Promise<void> {
+    const key = `otp_verify_limit:${identifier}`;
+    try {
+      const attempts = await redis.incr(key);
+      if (attempts === 1) {
+        await redis.expire(key, OTP_VERIFY_WINDOW_SECONDS);
+      }
+    } catch (error) {
+      logger.warn({ err: error, key }, 'Redis unavailable for recording OTP verify failure');
+    }
+  }
+
+  private async clearVerifyOtpFailures(identifier: string): Promise<void> {
+    const key = `otp_verify_limit:${identifier}`;
+    try {
+      await redis.del(key);
+    } catch (error) {
+      logger.warn({ err: error, key }, 'Redis unavailable for clearing OTP verify failures');
+    }
+  }
+
   async register(input: RegisterInput): Promise<OtpChallengeData> {
     const email = input.email.trim().toLowerCase();
     const phone = normalizeVietnamesePhone(input.phone);
     const fullName = input.fullName.trim();
+
+    const attemptsRemainingInHour = await this.consumeOtpSendQuota(email);
 
     const [existingByEmail, existingByPhone] = await Promise.all([
       userRepository.findByEmail(email),
@@ -156,16 +236,130 @@ export class AuthService {
       throw error;
     }
 
+    if (env.NODE_ENV === 'development' || env.NODE_ENV === 'test') {
+      logger.info({ email }, `[DEV OTP] Verification code for ${email}: ${otpCode}`);
+    }
+
+    await mailService.sendOtpEmail(email, otpCode, OTP_TTL_SECONDS / 60);
+
     return {
-      identifier: phone,
-      maskedDestination: maskPhone(phone),
-      channel: 'SMS',
+      identifier: email,
+      maskedDestination: maskEmail(email),
+      channel: 'EMAIL',
       otpExpiresInSeconds: OTP_TTL_SECONDS,
       otpExpiresAt: otpExpiresAt.toISOString(),
       resendAvailableInSeconds: OTP_RESEND_SECONDS,
       maxAttemptsPerHour: OTP_MAX_ATTEMPTS_PER_HOUR,
-      attemptsRemainingInHour: OTP_MAX_ATTEMPTS_PER_HOUR - 1,
+      attemptsRemainingInHour,
     };
+  }
+
+  async verifyOtp(input: VerifyOtpInput): Promise<AuthTokenData> {
+    const rawIdentifier = input.identifier.trim();
+    const isEmail = rawIdentifier.includes('@');
+    const normalizedIdentifier = isEmail
+      ? rawIdentifier.toLowerCase()
+      : normalizeVietnamesePhone(rawIdentifier);
+
+    await this.ensureVerifyOtpWithinLimit(normalizedIdentifier);
+
+    const otpHash = jwtService.hashToken(input.otpCode.trim());
+
+    type VerifyOutcome =
+      | { status: 'OK'; data: AuthTokenData }
+      | { status: 'EXPIRED' }
+      | { status: 'INVALID' };
+
+    const outcome = await sequelize.transaction<VerifyOutcome>(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const queryOptions = { transaction, lock: transaction.LOCK.UPDATE };
+        const user = isEmail
+          ? await userRepository.findByEmail(normalizedIdentifier, queryOptions)
+          : await userRepository.findByPhone(normalizedIdentifier, queryOptions);
+
+        if (!user) {
+          return { status: 'INVALID' };
+        }
+
+        const userId = toSafeId(user.id);
+        const activeTokens = await authTokenRepository.findActiveByUserAndType(
+          userId,
+          AuthTokenType.OTP_VERIFY,
+          { transaction, lock: transaction.LOCK.UPDATE },
+        );
+
+        const matchedToken = activeTokens.find((token) =>
+          timingSafeHexEqual(token.tokenHash, otpHash),
+        );
+
+        if (!matchedToken) {
+          const expiredToken = await authTokenRepository.findOne(
+            {
+              userId,
+              tokenType: AuthTokenType.OTP_VERIFY,
+              tokenHash: otpHash,
+              usedAt: { [Op.is]: null },
+              revokedAt: { [Op.is]: null },
+            },
+            { transaction },
+          );
+          return expiredToken ? { status: 'EXPIRED' } : { status: 'INVALID' };
+        }
+
+        const now = new Date();
+        const updatedCount = await authTokenRepository.updateWhere(
+          { usedAt: now, revokedAt: now },
+          {
+            id: toSafeId(matchedToken.id),
+            usedAt: { [Op.is]: null },
+            revokedAt: { [Op.is]: null },
+          },
+          { transaction },
+        );
+
+        if (updatedCount !== 1) {
+          return { status: 'INVALID' };
+        }
+
+        await authTokenRepository.revokeAllForUser(userId, AuthTokenType.OTP_VERIFY, {
+          transaction,
+        });
+
+        if (user.status === UserStatus.PENDING_VERIFY) {
+          await userRepository.updateWhere(
+            { status: UserStatus.ACTIVE },
+            { id: userId },
+            { transaction },
+          );
+          user.status = UserStatus.ACTIVE;
+        }
+
+        const data = await this.issueTokenPair(user, transaction);
+        return { status: 'OK', data };
+      },
+    );
+
+    if (outcome.status === 'EXPIRED') {
+      await this.recordVerifyOtpFailure(normalizedIdentifier);
+      throw new AppError({
+        statusCode: 400,
+        code: 'TOKEN_EXPIRED',
+        details: [{ field: 'otpCode', reason: 'OTP code has expired.' }],
+      });
+    }
+
+    if (outcome.status === 'INVALID') {
+      await this.recordVerifyOtpFailure(normalizedIdentifier);
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_FAILED',
+        details: [{ field: 'otpCode', reason: 'Invalid or expired OTP code.' }],
+      });
+    }
+
+    await this.clearVerifyOtpFailures(normalizedIdentifier);
+    return outcome.data;
   }
 
   async login(input: LoginInput): Promise<AuthTokenData> {
@@ -175,6 +369,7 @@ export class AuthService {
     type LoginOutcome =
       | { status: 'OK'; data: AuthTokenData }
       | { status: 'LOCKED' }
+      | { status: 'PENDING_VERIFY' }
       | { status: 'UNAUTHORIZED' };
 
     const outcome = await sequelize.transaction<LoginOutcome>(
@@ -195,7 +390,12 @@ export class AuthService {
           return { status: 'LOCKED' };
         }
 
-        if (user.status === UserStatus.DISABLED || user.status === UserStatus.PENDING_VERIFY) {
+        if (user.status === UserStatus.PENDING_VERIFY) {
+          await bcrypt.compare(input.password, DUMMY_PASSWORD_HASH);
+          return { status: 'PENDING_VERIFY' };
+        }
+
+        if (user.status === UserStatus.DISABLED) {
           await bcrypt.compare(input.password, DUMMY_PASSWORD_HASH);
           return { status: 'UNAUTHORIZED' };
         }
@@ -244,6 +444,13 @@ export class AuthService {
 
     if (outcome.status === 'LOCKED') {
       throw new AppError({ statusCode: 423, code: 'ACCOUNT_LOCKED' });
+    }
+    if (outcome.status === 'PENDING_VERIFY') {
+      throw new AppError({
+        statusCode: 401,
+        code: 'UNAUTHORIZED',
+        details: [{ field: 'status', reason: 'Account is pending OTP verification.' }],
+      });
     }
     if (outcome.status === 'UNAUTHORIZED') {
       throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
