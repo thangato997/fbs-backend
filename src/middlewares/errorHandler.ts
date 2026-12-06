@@ -8,7 +8,9 @@ function translate(req: Request, key: string, fallback: string): string {
   if (typeof req.t === 'function') {
     return req.t(key, { defaultValue: fallback });
   }
-  return i18next.t(key, { defaultValue: fallback });
+  const headerLang = req.header('accept-language')?.split(',')[0]?.trim().slice(0, 2);
+  const lng = headerLang === 'en' ? 'en' : 'vi';
+  return i18next.t(key, { lng, defaultValue: fallback });
 }
 
 function isJsonSyntaxError(err: unknown): err is SyntaxError & { status?: number; type?: string } {

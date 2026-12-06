@@ -27,9 +27,9 @@ export function createApp(): Express {
       credentials: true,
     }),
   );
+  app.use(i18nMiddleware);
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: true }));
-  app.use(i18nMiddleware);
   app.use(requestLoggerMiddleware);
 
   // Swagger UI (/api-docs and /swagger-ui.html redirect)
