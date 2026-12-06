@@ -140,6 +140,20 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       return 1;
     });
 
+    vi.spyOn(authTokenRepository, 'findActiveByUserAndType').mockImplementation(
+      async (userId, tokenType) => {
+        const now = Date.now();
+        return tokens.filter(
+          (t) =>
+            t.userId === Number(userId) &&
+            t.tokenType === tokenType &&
+            t.usedAt === null &&
+            t.revokedAt === null &&
+            t.expiresAt.getTime() > now,
+        ) as never;
+      },
+    );
+
     vi.spyOn(authTokenRepository, 'findOne').mockImplementation(async (where) => {
       const w = where as { tokenHash?: string; tokenType?: AuthTokenType };
       const found = tokens.find(
@@ -235,6 +249,63 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
         phone: '0903333333',
         fullName: 'Weak Pass',
         password: 'password',
+      });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('VALIDATION_FAILED');
+    });
+  });
+
+  describe('POST /api/v1/auth/verify-otp', () => {
+    it('activates PENDING_VERIFY user on valid OTP, returns AuthTokenData, and prevents OTP reuse', async () => {
+      const user = await seedUser({ status: UserStatus.PENDING_VERIFY });
+      const otpCode = '842910';
+      tokens.push({
+        id: nextTokenId++,
+        userId: user.id,
+        tokenType: AuthTokenType.OTP_VERIFY,
+        tokenHash: jwtService.hashToken(otpCode),
+        expiresAt: new Date(Date.now() + 180_000),
+        usedAt: null,
+        revokedAt: null,
+      });
+
+      const verifyRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: '0909888684',
+        otpCode,
+      });
+
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.success).toBe(true);
+      expect(verifyRes.body.data.tokenType).toBe('Bearer');
+      expect(verifyRes.body.data.accessToken).toBeTruthy();
+      expect(verifyRes.body.data.refreshToken).toBeTruthy();
+      expect(verifyRes.body.data.user.status).toBe(UserStatus.ACTIVE);
+      expect(user.status).toBe(UserStatus.ACTIVE);
+
+      const reuseRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: '0909888684',
+        otpCode,
+      });
+      expect(reuseRes.status).toBe(400);
+      expect(reuseRes.body.error.code).toBe('VALIDATION_FAILED');
+    });
+
+    it('rejects wrong OTP with 400 VALIDATION_FAILED', async () => {
+      const user = await seedUser({ status: UserStatus.PENDING_VERIFY });
+      tokens.push({
+        id: nextTokenId++,
+        userId: user.id,
+        tokenType: AuthTokenType.OTP_VERIFY,
+        tokenHash: jwtService.hashToken('123456'),
+        expiresAt: new Date(Date.now() + 180_000),
+        usedAt: null,
+        revokedAt: null,
+      });
+
+      const res = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'an.nguyen@email.com',
+        otpCode: '000000',
       });
 
       expect(res.status).toBe(400);

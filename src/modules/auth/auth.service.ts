@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { Op, Transaction, UniqueConstraintError } from 'sequelize';
 import { env } from '../../config/env.js';
+import { logger } from '../../config/logger.js';
 import {
   AuthTokenType,
   authTokenRepository,
@@ -18,6 +19,7 @@ import {
   normalizeVietnamesePhone,
   type RefreshInput,
   type RegisterInput,
+  type VerifyOtpInput,
 } from './auth.schema.js';
 import { jwtService } from './jwt.service.js';
 
@@ -156,6 +158,13 @@ export class AuthService {
       throw error;
     }
 
+    if (env.NODE_ENV !== 'production') {
+      logger.info(
+        { identifier: phone, email, otp: otpCode, expiresAt: otpExpiresAt.toISOString() },
+        'Registration OTP generated',
+      );
+    }
+
     return {
       identifier: phone,
       maskedDestination: maskPhone(phone),
@@ -250,6 +259,83 @@ export class AuthService {
     }
 
     return outcome.data;
+  }
+
+  async verifyOtp(input: VerifyOtpInput): Promise<AuthTokenData> {
+    const rawIdentifier = input.identifier.trim();
+    const isEmail = rawIdentifier.includes('@');
+    const candidateHashBuf = Buffer.from(jwtService.hashToken(input.otpCode.trim()), 'utf8');
+
+    return sequelize.transaction(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const queryOptions = { transaction, lock: transaction.LOCK.UPDATE };
+        const user = isEmail
+          ? await userRepository.findByEmail(rawIdentifier.toLowerCase(), queryOptions)
+          : await userRepository.findByPhone(normalizeVietnamesePhone(rawIdentifier), queryOptions);
+
+        if (!user || user.status === UserStatus.DISABLED || user.status === UserStatus.LOCKED) {
+          throw new AppError({
+            statusCode: 400,
+            code: 'VALIDATION_FAILED',
+            details: [{ field: 'otpCode', reason: 'Invalid or expired OTP.' }],
+          });
+        }
+
+        const userId = toSafeId(user.id);
+        const activeOtps = await authTokenRepository.findActiveByUserAndType(
+          userId,
+          AuthTokenType.OTP_VERIFY,
+          { transaction },
+        );
+
+        const matchedToken = activeOtps.find((record) => {
+          const storedBuf = Buffer.from(record.tokenHash, 'utf8');
+          return (
+            storedBuf.length === candidateHashBuf.length &&
+            crypto.timingSafeEqual(storedBuf, candidateHashBuf)
+          );
+        });
+
+        if (!matchedToken) {
+          throw new AppError({
+            statusCode: 400,
+            code: 'VALIDATION_FAILED',
+            details: [{ field: 'otpCode', reason: 'Invalid or expired OTP.' }],
+          });
+        }
+
+        const now = new Date();
+        const updatedCount = await authTokenRepository.updateWhere(
+          { usedAt: now, revokedAt: now },
+          {
+            id: toSafeId(matchedToken.id),
+            usedAt: { [Op.is]: null },
+            revokedAt: { [Op.is]: null },
+          },
+          { transaction },
+        );
+
+        if (updatedCount !== 1) {
+          throw new AppError({
+            statusCode: 400,
+            code: 'VALIDATION_FAILED',
+            details: [{ field: 'otpCode', reason: 'Invalid or expired OTP.' }],
+          });
+        }
+
+        if (user.status !== UserStatus.ACTIVE) {
+          await userRepository.updateWhere(
+            { status: UserStatus.ACTIVE },
+            { id: userId },
+            { transaction },
+          );
+          user.status = UserStatus.ACTIVE;
+        }
+
+        return this.issueTokenPair(user, transaction);
+      },
+    );
   }
 
   async refresh(input: RefreshInput): Promise<AuthTokenData> {
