@@ -677,16 +677,20 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(expiredRes.body.error.code).toBe('TOKEN_EXPIRED');
     });
 
-    it('returns HTTP 429 RATE_LIMIT_EXCEEDED on 6th OTP send request within 1 hour', async () => {
-      for (let i = 1; i <= 5; i += 1) {
-        const res = await request(app).post('/api/v1/auth/register').send({
-          email: 'ratelimit@example.com',
-          phone: `090900000${i}`,
-          fullName: 'Rate Limit User',
-          password: 'Password@123',
-        });
-        expect(res.status).not.toBe(429);
-      }
+    it('returns HTTP 429 RATE_LIMIT_EXCEEDED on 6th OTP send request within 1 hour without consuming quota on duplicates', async () => {
+      await seedUser({ email: 'pending.dup@example.com', phone: '0909000099', status: UserStatus.PENDING_VERIFY });
+
+      const dupRes = await request(app).post('/api/v1/auth/register').send({
+        email: 'pending.dup@example.com',
+        phone: '0909000098',
+        fullName: 'Pending Dup',
+        password: 'Password@123',
+      });
+      expect(dupRes.status).toBe(400);
+      expect(dupRes.body.error.code).toBe('VALIDATION_FAILED');
+      expect(redisStore.get('otp_limit:pending.dup@example.com')).toBeUndefined();
+
+      redisStore.set('otp_limit:ratelimit@example.com', 5);
 
       const sixthRes = await request(app).post('/api/v1/auth/register').send({
         email: 'ratelimit@example.com',
@@ -700,7 +704,93 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(sixthRes.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
     });
 
-    it('returns HTTP 429 RATE_LIMIT_EXCEEDED after 5 failed verify-otp attempts', async () => {
+    it('verifies OTP using +84 Vietnamese phone identifier and activates account', async () => {
+      await request(app).post('/api/v1/auth/register').send({
+        email: 'phone.otp@example.com',
+        phone: '+84909444555',
+        fullName: 'Phone OTP User',
+        password: 'Password@123',
+      });
+
+      const sentOtp = (mailService.sendOtpEmail as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string;
+
+      const verifyRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: '+84909444555',
+        otpCode: sentOtp,
+      });
+
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.data.user.status).toBe(UserStatus.ACTIVE);
+      expect(verifyRes.body.data.user.phone).toBe('0909444555');
+    });
+
+    it('rejects verify-otp for DISABLED (401) and LOCKED (423) accounts', async () => {
+      const disabledUser = await seedUser({
+        email: 'disabled.otp@example.com',
+        phone: '0909111001',
+        status: UserStatus.DISABLED,
+      });
+      const lockedUser = await seedUser({
+        email: 'locked.otp@example.com',
+        phone: '0909111002',
+        status: UserStatus.LOCKED,
+        lockedUntil: new Date(Date.now() + 60_000),
+      });
+
+      tokens.push(
+        {
+          id: nextTokenId++,
+          userId: disabledUser.id,
+          tokenType: AuthTokenType.OTP_VERIFY,
+          tokenHash: jwtService.hashToken('123456'),
+          expiresAt: new Date(Date.now() + 180_000),
+          usedAt: null,
+          revokedAt: null,
+        },
+        {
+          id: nextTokenId++,
+          userId: lockedUser.id,
+          tokenType: AuthTokenType.OTP_VERIFY,
+          tokenHash: jwtService.hashToken('654321'),
+          expiresAt: new Date(Date.now() + 180_000),
+          usedAt: null,
+          revokedAt: null,
+        },
+      );
+
+      const disabledRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'disabled.otp@example.com',
+        otpCode: '123456',
+      });
+      expect(disabledRes.status).toBe(401);
+      expect(disabledRes.body.error.code).toBe('UNAUTHORIZED');
+
+      const lockedRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'locked.otp@example.com',
+        otpCode: '654321',
+      });
+      expect(lockedRes.status).toBe(423);
+      expect(lockedRes.body.error.code).toBe('ACCOUNT_LOCKED');
+    });
+
+    it('does not leak PENDING_VERIFY status on wrong password in login', async () => {
+      await seedUser({
+        email: 'enum.pending@example.com',
+        phone: '0909222333',
+        status: UserStatus.PENDING_VERIFY,
+      });
+
+      const wrongPassRes = await request(app).post('/api/v1/auth/login').send({
+        identifier: 'enum.pending@example.com',
+        password: 'WrongPassword@1',
+      });
+
+      expect(wrongPassRes.status).toBe(401);
+      expect(wrongPassRes.body.error.code).toBe('UNAUTHORIZED');
+      expect(wrongPassRes.body.error.details).toBeUndefined();
+    });
+
+    it('enforces verify-otp rate limit across email + phone and under parallel brute-force requests', async () => {
       await request(app).post('/api/v1/auth/register').send({
         email: 'verify.limit@example.com',
         phone: '0909333444',
@@ -708,20 +798,20 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
         password: 'Password@123',
       });
 
-      for (let i = 1; i <= 5; i += 1) {
-        const res = await request(app).post('/api/v1/auth/verify-otp').send({
-          identifier: 'verify.limit@example.com',
-          otpCode: '000000',
-        });
-        expect(res.status).toBe(400);
-      }
+      const responses = await Promise.all(
+        Array.from({ length: 8 }, (_, idx) =>
+          request(app)
+            .post('/api/v1/auth/verify-otp')
+            .send({
+              identifier: idx % 2 === 0 ? 'verify.limit@example.com' : '0909333444',
+              otpCode: '000000',
+            }),
+        ),
+      );
 
-      const sixthRes = await request(app).post('/api/v1/auth/verify-otp').send({
-        identifier: 'verify.limit@example.com',
-        otpCode: '000000',
-      });
-      expect(sixthRes.status).toBe(429);
-      expect(sixthRes.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      const statuses = responses.map((r) => r.status);
+      expect(statuses.filter((s) => s === 400)).toHaveLength(5);
+      expect(statuses.filter((s) => s === 429)).toHaveLength(3);
     });
   });
 });
