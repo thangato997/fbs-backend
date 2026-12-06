@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { validate } from '../../middlewares/validate.js';
 import { asyncHandler } from '../common/apiResponse.js';
 import { authController } from './auth.controller.js';
-import { loginSchema, refreshSchema, registerSchema } from './auth.schema.js';
+import { loginSchema, refreshSchema, registerSchema, verifyOtpSchema } from './auth.schema.js';
 
 export const authRouter = Router();
 
@@ -10,6 +10,12 @@ authRouter.post(
   '/register',
   validate({ body: registerSchema }),
   asyncHandler((req, res) => authController.register(req, res)),
+);
+
+authRouter.post(
+  '/verify-otp',
+  validate({ body: verifyOtpSchema }),
+  asyncHandler((req, res) => authController.verifyOtp(req, res)),
 );
 
 authRouter.post(

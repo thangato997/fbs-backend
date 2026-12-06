@@ -24,6 +24,12 @@ const envSchema = z
     REDIS_HOST: z.string().default('localhost'),
     REDIS_PORT: z.coerce.number().int().min(1).max(65535).default(6379),
     REDIS_PASSWORD: z.string().default(''),
+    MAILPIT_HOST: z.string().default('localhost'),
+    MAILPIT_SMTP_PORT: z.coerce.number().int().min(1).max(65535).default(1025),
+    MAIL_FROM: z.string().trim().min(1).default('no-reply@fbs.local'),
+    MAIL_USERNAME: z.string().default(''),
+    MAIL_PASSWORD: z.string().default(''),
+    MAIL_TIMEOUT_MS: z.coerce.number().int().min(500).max(30000).default(3000),
     ENCRYPTION_KEY: z
       .string()
       .regex(/^[0-9a-fA-F]{64}$/, 'ENCRYPTION_KEY must be a 64-character hex string (32 bytes)')
