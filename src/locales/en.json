@@ -1,1 +1,31 @@
-{}
+{
+  "common": {
+    "healthy": "Service is healthy.",
+    "notFound": "Requested resource was not found.",
+    "internalError": "An internal server error occurred. Please try again later.",
+    "invalidJson": "Malformed JSON request body."
+  },
+  "errors": {
+    "VALIDATION_FAILED": "Input validation failed.",
+    "PASSENGER_AGE_MISMATCH": "Passenger age does not match the selected passenger type.",
+    "PASSPORT_EXPIRY_INVALID": "Passport must be valid for at least 6 months after the final arrival date.",
+    "EXIT_ROW_RESTRICTED": "Passenger is not eligible for an exit row seat.",
+    "VOUCHER_INVALID": "Promotion code is invalid or has reached its usage limit.",
+    "UNAUTHORIZED": "Authentication is required to perform this action.",
+    "TOKEN_EXPIRED": "Authentication token or verification code has expired.",
+    "FORBIDDEN": "You do not have permission to access this resource.",
+    "BOOKING_NOT_FOUND": "Booking not found or lookup details do not match.",
+    "PRICE_CHANGED": "Flight fare has changed. Please review and confirm the new price.",
+    "OUT_OF_SEATS": "Selected flight or fare class is out of seats.",
+    "SEAT_ALREADY_LOCKED": "Selected seat is already locked by another passenger.",
+    "IDEMPOTENCY_CONFLICT": "Duplicate request detected for this Idempotency-Key.",
+    "TTL_EXPIRED": "Booking hold time has expired.",
+    "REFUND_NOT_ALLOWED": "Refund is not allowed for this fare class.",
+    "EXCHANGE_NOT_ALLOWED": "Flight exchange is not allowed for this fare class.",
+    "VAT_WINDOW_EXPIRED": "The time window for requesting a VAT invoice has expired.",
+    "ACCOUNT_LOCKED": "Account is temporarily locked due to multiple failed login attempts.",
+    "RATE_LIMIT_EXCEEDED": "Too many requests. Please try again later.",
+    "NOT_FOUND": "Requested resource was not found.",
+    "INTERNAL_SERVER_ERROR": "An internal server error occurred. Please try again later."
+  }
+}
