@@ -43,6 +43,7 @@ export class JwtService {
     };
 
     return jwt.sign(payload, env.JWT_ACCESS_SECRET, {
+      algorithm: 'HS256',
       expiresIn: env.JWT_ACCESS_EXPIRES_IN,
     });
   }
@@ -57,6 +58,7 @@ export class JwtService {
     };
 
     const token = jwt.sign(payload, env.JWT_REFRESH_SECRET, {
+      algorithm: 'HS256',
       expiresIn: env.JWT_REFRESH_EXPIRES_IN,
     });
     const expiresAt = new Date(Date.now() + env.JWT_REFRESH_EXPIRES_IN * 1000);
@@ -118,7 +120,7 @@ export class JwtService {
 
   private verifyToken(token: string, secret: string): jwt.JwtPayload {
     try {
-      const decoded = jwt.verify(token, secret);
+      const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
       if (!decoded || typeof decoded === 'string') {
         throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
       }

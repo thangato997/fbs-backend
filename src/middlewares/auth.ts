@@ -9,12 +9,8 @@ function extractBearerToken(req: Request): string | null {
     return null;
   }
 
-  const [scheme, token] = authHeader.split(' ');
-  if (scheme?.toLowerCase() !== 'bearer' || !token) {
-    return null;
-  }
-
-  return token.trim();
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  return match?.[1] ?? null;
 }
 
 export const authenticateJwt: RequestHandler = (

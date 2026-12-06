@@ -1,15 +1,25 @@
 import { z } from 'zod';
 
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
-const PHONE_REGEX = /^(?:\+84|0)\d{9,10}$/;
+const NORMALIZED_VN_PHONE_REGEX = /^0[1-9]\d{8,9}$/;
+
+export function normalizeVietnamesePhone(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('+84')) {
+    return `0${trimmed.slice(3)}`;
+  }
+  return trimmed;
+}
 
 export const registerSchema = z.object({
   email: z.string().trim().email('Invalid email address').max(120),
   phone: z
     .string()
     .trim()
-    .regex(PHONE_REGEX, 'Invalid phone number format')
-    .max(20),
+    .transform(normalizeVietnamesePhone)
+    .refine((val) => NORMALIZED_VN_PHONE_REGEX.test(val) && val.length <= 20, {
+      message: 'Invalid phone number format',
+    }),
   fullName: z.string().trim().min(1, 'Full name is required').max(120),
   password: z
     .string()

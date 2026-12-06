@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
-import { Op, Transaction } from 'sequelize';
+import { Op, Transaction, UniqueConstraintError } from 'sequelize';
 import { env } from '../../config/env.js';
 import {
   AuthTokenType,
@@ -13,7 +13,12 @@ import {
   userRepository,
 } from '../../database/index.js';
 import { AppError } from '../common/apiResponse.js';
-import type { LoginInput, RefreshInput, RegisterInput } from './auth.schema.js';
+import {
+  type LoginInput,
+  normalizeVietnamesePhone,
+  type RefreshInput,
+  type RegisterInput,
+} from './auth.schema.js';
 import { jwtService } from './jwt.service.js';
 
 const LOCKOUT_MAX_ATTEMPTS = 5;
@@ -21,6 +26,7 @@ const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
 const OTP_TTL_SECONDS = 180;
 const OTP_RESEND_SECONDS = 60;
 const OTP_MAX_ATTEMPTS_PER_HOUR = 5;
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync('DummyPassword@123!', env.BCRYPT_ROUNDS);
 
 export interface UserSummaryDto {
   id: number;
@@ -73,7 +79,7 @@ function maskPhone(phone: string): string {
 export class AuthService {
   async register(input: RegisterInput): Promise<OtpChallengeData> {
     const email = input.email.trim().toLowerCase();
-    const phone = input.phone.trim();
+    const phone = normalizeVietnamesePhone(input.phone);
     const fullName = input.fullName.trim();
 
     const [existingByEmail, existingByPhone] = await Promise.all([
@@ -102,35 +108,53 @@ export class AuthService {
     const otpHash = jwtService.hashToken(otpCode);
     const otpExpiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000);
 
-    await sequelize.transaction(
-      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
-      async (transaction) => {
-        const user = await userRepository.create(
-          {
-            email,
-            phone,
-            passwordHash,
-            fullName,
-            role: UserRole.MEMBER,
-            status: UserStatus.PENDING_VERIFY,
-            failedAttempts: 0,
-            lockedUntil: null,
-            loyaltyPoints: 0,
-          },
-          { transaction },
-        );
+    try {
+      await sequelize.transaction(
+        { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+        async (transaction) => {
+          const user = await userRepository.create(
+            {
+              email,
+              phone,
+              passwordHash,
+              fullName,
+              role: UserRole.MEMBER,
+              status: UserStatus.PENDING_VERIFY,
+              failedAttempts: 0,
+              lockedUntil: null,
+              loyaltyPoints: 0,
+            },
+            { transaction },
+          );
 
-        await authTokenRepository.create(
-          {
-            userId: toSafeId(user.id),
-            tokenType: AuthTokenType.OTP_VERIFY,
-            tokenHash: otpHash,
-            expiresAt: otpExpiresAt,
-          },
-          { transaction },
-        );
-      },
-    );
+          await authTokenRepository.create(
+            {
+              userId: toSafeId(user.id),
+              tokenType: AuthTokenType.OTP_VERIFY,
+              tokenHash: otpHash,
+              expiresAt: otpExpiresAt,
+            },
+            { transaction },
+          );
+        },
+      );
+    } catch (error) {
+      if (error instanceof UniqueConstraintError) {
+        const fields = Object.keys(error.fields ?? {});
+        const isPhone = fields.some((f) => f.includes('phone'));
+        throw new AppError({
+          statusCode: 400,
+          code: 'VALIDATION_FAILED',
+          details: [
+            {
+              field: isPhone ? 'phone' : 'email',
+              reason: isPhone ? 'Phone number is already registered.' : 'Email is already registered.',
+            },
+          ],
+        });
+      }
+      throw error;
+    }
 
     return {
       identifier: phone,
@@ -145,75 +169,110 @@ export class AuthService {
   }
 
   async login(input: LoginInput): Promise<AuthTokenData> {
-    const identifier = input.identifier.trim();
-    const user = identifier.includes('@')
-      ? await userRepository.findByEmail(identifier.toLowerCase())
-      : await userRepository.findByPhone(identifier);
+    const rawIdentifier = input.identifier.trim();
+    const isEmail = rawIdentifier.includes('@');
 
-    if (!user) {
-      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
-    }
+    type LoginOutcome =
+      | { status: 'OK'; data: AuthTokenData }
+      | { status: 'LOCKED' }
+      | { status: 'UNAUTHORIZED' };
 
-    const now = Date.now();
-    if (user.lockedUntil && user.lockedUntil.getTime() > now) {
+    const outcome = await sequelize.transaction<LoginOutcome>(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const queryOptions = { transaction, lock: transaction.LOCK.UPDATE };
+        const user = isEmail
+          ? await userRepository.findByEmail(rawIdentifier.toLowerCase(), queryOptions)
+          : await userRepository.findByPhone(normalizeVietnamesePhone(rawIdentifier), queryOptions);
+
+        if (!user) {
+          await bcrypt.compare(input.password, DUMMY_PASSWORD_HASH);
+          return { status: 'UNAUTHORIZED' };
+        }
+
+        const now = Date.now();
+        if (user.lockedUntil && user.lockedUntil.getTime() > now) {
+          return { status: 'LOCKED' };
+        }
+
+        if (user.status === UserStatus.DISABLED || user.status === UserStatus.PENDING_VERIFY) {
+          await bcrypt.compare(input.password, DUMMY_PASSWORD_HASH);
+          return { status: 'UNAUTHORIZED' };
+        }
+
+        const isPasswordValid = await bcrypt.compare(input.password, user.passwordHash);
+        const userId = toSafeId(user.id);
+
+        if (!isPasswordValid) {
+          const baseAttempts =
+            user.lockedUntil && user.lockedUntil.getTime() <= now ? 0 : (user.failedAttempts ?? 0);
+          const nextFailedAttempts = baseAttempts + 1;
+          const shouldLock = nextFailedAttempts >= LOCKOUT_MAX_ATTEMPTS;
+
+          await userRepository.updateWhere(
+            {
+              failedAttempts: nextFailedAttempts,
+              lockedUntil: shouldLock ? new Date(now + LOCKOUT_DURATION_MS) : null,
+              status: shouldLock ? UserStatus.LOCKED : UserStatus.ACTIVE,
+            },
+            { id: userId },
+            { transaction },
+          );
+
+          return { status: 'UNAUTHORIZED' };
+        }
+
+        if (user.failedAttempts > 0 || user.lockedUntil || user.status === UserStatus.LOCKED) {
+          await userRepository.updateWhere(
+            {
+              failedAttempts: 0,
+              lockedUntil: null,
+              status: UserStatus.ACTIVE,
+            },
+            { id: userId },
+            { transaction },
+          );
+          user.failedAttempts = 0;
+          user.lockedUntil = null;
+          user.status = UserStatus.ACTIVE;
+        }
+
+        const data = await this.issueTokenPair(user, transaction);
+        return { status: 'OK', data };
+      },
+    );
+
+    if (outcome.status === 'LOCKED') {
       throw new AppError({ statusCode: 423, code: 'ACCOUNT_LOCKED' });
     }
-
-    if (user.status === UserStatus.DISABLED || user.status === UserStatus.PENDING_VERIFY) {
+    if (outcome.status === 'UNAUTHORIZED') {
       throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
     }
 
-    const isPasswordValid = await bcrypt.compare(input.password, user.passwordHash);
-    const userId = toSafeId(user.id);
-
-    if (!isPasswordValid) {
-      const nextFailedAttempts = (user.failedAttempts ?? 0) + 1;
-      const shouldLock = nextFailedAttempts >= LOCKOUT_MAX_ATTEMPTS;
-
-      await userRepository.updateWhere(
-        {
-          failedAttempts: nextFailedAttempts,
-          lockedUntil: shouldLock ? new Date(now + LOCKOUT_DURATION_MS) : null,
-          status: shouldLock ? UserStatus.LOCKED : user.status,
-        },
-        { id: userId },
-      );
-
-      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
-    }
-
-    if (user.failedAttempts > 0 || user.lockedUntil || user.status === UserStatus.LOCKED) {
-      await userRepository.updateWhere(
-        {
-          failedAttempts: 0,
-          lockedUntil: null,
-          status: UserStatus.ACTIVE,
-        },
-        { id: userId },
-      );
-      user.failedAttempts = 0;
-      user.lockedUntil = null;
-      user.status = UserStatus.ACTIVE;
-    }
-
-    return this.issueTokenPair(user);
+    return outcome.data;
   }
 
   async refresh(input: RefreshInput): Promise<AuthTokenData> {
-    jwtService.verifyRefreshToken(input.refreshToken);
+    const payload = jwtService.verifyRefreshToken(input.refreshToken);
     const tokenHash = jwtService.hashToken(input.refreshToken);
 
-    return sequelize.transaction(
+    const outcome = await sequelize.transaction<
+      { status: 'OK'; data: AuthTokenData } | { status: 'REPLAY' } | { status: 'UNAUTHORIZED' }
+    >(
       { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
       async (transaction) => {
         const storedToken = await authTokenRepository.findActiveToken(
           tokenHash,
           AuthTokenType.REFRESH,
-          { transaction },
+          { transaction, lock: transaction.LOCK.UPDATE },
         );
 
         if (!storedToken) {
-          throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+          const existingToken = await authTokenRepository.findOne(
+            { tokenHash, tokenType: AuthTokenType.REFRESH },
+            { transaction },
+          );
+          return existingToken ? { status: 'REPLAY' } : { status: 'UNAUTHORIZED' };
         }
 
         const now = new Date();
@@ -228,17 +287,29 @@ export class AuthService {
         );
 
         if (updatedCount !== 1) {
-          throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+          return { status: 'REPLAY' };
         }
 
         const user = await userRepository.findById(toSafeId(storedToken.userId), { transaction });
         if (!user || user.status !== UserStatus.ACTIVE) {
-          throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+          return { status: 'UNAUTHORIZED' };
         }
 
-        return this.issueTokenPair(user, transaction);
+        const data = await this.issueTokenPair(user, transaction);
+        return { status: 'OK', data };
       },
     );
+
+    if (outcome.status === 'REPLAY') {
+      await authTokenRepository.revokeAllForUser(payload.sub, AuthTokenType.REFRESH);
+      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+    }
+
+    if (outcome.status === 'UNAUTHORIZED') {
+      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+    }
+
+    return outcome.data;
   }
 
   private async issueTokenPair(user: User, transaction?: Transaction): Promise<AuthTokenData> {

@@ -1,7 +1,10 @@
 import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { UniqueConstraintError } from 'sequelize';
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.js';
+import { env } from '../../src/config/env.js';
 import {
   AuthTokenType,
   authTokenRepository,
@@ -136,6 +139,28 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       Object.assign(target, values);
       return 1;
     });
+
+    vi.spyOn(authTokenRepository, 'findOne').mockImplementation(async (where) => {
+      const w = where as { tokenHash?: string; tokenType?: AuthTokenType };
+      const found = tokens.find(
+        (t) => t.tokenHash === w.tokenHash && t.tokenType === w.tokenType,
+      );
+      return (found as never) ?? null;
+    });
+
+    vi.spyOn(authTokenRepository, 'revokeAllForUser').mockImplementation(
+      async (userId, tokenType) => {
+        const now = new Date();
+        let count = 0;
+        for (const t of tokens) {
+          if (t.userId === Number(userId) && t.tokenType === tokenType && t.revokedAt === null) {
+            t.revokedAt = now;
+            count += 1;
+          }
+        }
+        return count;
+      },
+    );
   });
 
   async function seedUser(overrides: Partial<MockUserRecord> = {}): Promise<MockUserRecord> {
@@ -302,6 +327,112 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
 
       expect(reuseRes.status).toBe(401);
       expect(reuseRes.body.error.code).toBe('UNAUTHORIZED');
+
+      // Replay detection must revoke all active refresh tokens for that user
+      const newRefreshToken = refreshRes.body.data.refreshToken as string;
+      const followUpRes = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: newRefreshToken });
+      expect(followUpRes.status).toBe(401);
+      expect(followUpRes.body.error.code).toBe('UNAUTHORIZED');
+    });
+  });
+
+  describe('Edge cases (phone normalization, status, lockout expiry & UniqueConstraintError)', () => {
+    it('normalizes +84 phone numbers to 0xxxxxxxxx on register and login', async () => {
+      const regRes = await request(app).post('/api/v1/auth/register').send({
+        email: 'vnphone@example.com',
+        phone: '+84909888684',
+        fullName: 'Trần Văn Bình',
+        password: 'Password@123',
+      });
+
+      expect(regRes.status).toBe(201);
+      expect(regRes.body.data.identifier).toBe('0909888684');
+      expect(users[0]!.phone).toBe('0909888684');
+
+      users[0]!.status = UserStatus.ACTIVE;
+
+      const loginWith84 = await request(app).post('/api/v1/auth/login').send({
+        identifier: '+84909888684',
+        password: 'Password@123',
+      });
+      expect(loginWith84.status).toBe(200);
+      expect(loginWith84.body.data.user.phone).toBe('0909888684');
+    });
+
+    it('rejects malformed +840 phone number and duplicate phone on register', async () => {
+      const badRes = await request(app).post('/api/v1/auth/register').send({
+        email: 'badphone@example.com',
+        phone: '+840909888684',
+        fullName: 'Bad Phone',
+        password: 'Password@123',
+      });
+      expect(badRes.status).toBe(400);
+      expect(badRes.body.error.code).toBe('VALIDATION_FAILED');
+
+      await seedUser({ email: 'u1@example.com', phone: '0909888684' });
+      const dupPhoneRes = await request(app).post('/api/v1/auth/register').send({
+        email: 'u2@example.com',
+        phone: '+84909888684',
+        fullName: 'Dup Phone',
+        password: 'Password@123',
+      });
+      expect(dupPhoneRes.status).toBe(400);
+      expect(dupPhoneRes.body.error.code).toBe('VALIDATION_FAILED');
+    });
+
+    it('maps concurrent UniqueConstraintError on register to 400 VALIDATION_FAILED', async () => {
+      vi.spyOn(userRepository, 'create').mockRejectedValueOnce(
+        new UniqueConstraintError({ fields: { email: 'race@example.com' } }),
+      );
+
+      const res = await request(app).post('/api/v1/auth/register').send({
+        email: 'race@example.com',
+        phone: '0909111222',
+        fullName: 'Race User',
+        password: 'Password@123',
+      });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('VALIDATION_FAILED');
+    });
+
+    it('rejects login for PENDING_VERIFY and DISABLED accounts with 401 UNAUTHORIZED', async () => {
+      await seedUser({ email: 'pending@example.com', phone: '0901000001', status: UserStatus.PENDING_VERIFY });
+      await seedUser({ email: 'disabled@example.com', phone: '0901000002', status: UserStatus.DISABLED });
+
+      const pendingRes = await request(app).post('/api/v1/auth/login').send({
+        identifier: 'pending@example.com',
+        password: 'Password@123',
+      });
+      expect(pendingRes.status).toBe(401);
+      expect(pendingRes.body.error.code).toBe('UNAUTHORIZED');
+
+      const disabledRes = await request(app).post('/api/v1/auth/login').send({
+        identifier: 'disabled@example.com',
+        password: 'Password@123',
+      });
+      expect(disabledRes.status).toBe(401);
+      expect(disabledRes.body.error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('allows login and resets lockout counters after 15-minute lockout expires', async () => {
+      const user = await seedUser({
+        status: UserStatus.LOCKED,
+        failedAttempts: 5,
+        lockedUntil: new Date(Date.now() - 1000),
+      });
+
+      const res = await request(app).post('/api/v1/auth/login').send({
+        identifier: 'an.nguyen@email.com',
+        password: 'Password@123',
+      });
+
+      expect(res.status).toBe(200);
+      expect(user.status).toBe(UserStatus.ACTIVE);
+      expect(user.failedAttempts).toBe(0);
+      expect(user.lockedUntil).toBeNull();
     });
   });
 
@@ -362,6 +493,12 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(csCreateFlight.status).toBe(403);
       expect(csCreateFlight.body.error.code).toBe('FORBIDDEN');
 
+      // CS_STAFF IS allowed to send IROPS notifications (ADM-05) -> passes RBAC (404 from notFoundHandler)
+      const csIropsNotify = await request(app)
+        .post('/api/v1/admin/flights/123/irops-notify')
+        .set('Authorization', `Bearer ${csToken}`);
+      expect(csIropsNotify.status).toBe(404);
+
       const csUsers = await request(app)
         .get('/api/v1/admin/users')
         .set('Authorization', `Bearer ${csToken}`);
@@ -384,6 +521,21 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
         .get('/api/v1/admin/users')
         .set('Authorization', `Bearer ${superToken}`);
       expect(superUsers.status).toBe(404);
+    });
+
+    it('returns 401 TOKEN_EXPIRED when access token is expired', async () => {
+      const expiredToken = jwt.sign(
+        { sub: 10, email: 'member@fbs.local', role: UserRole.MEMBER, type: 'access' },
+        env.JWT_ACCESS_SECRET,
+        { algorithm: 'HS256', expiresIn: -10 },
+      );
+
+      const res = await request(app)
+        .get('/api/v1/member/profile')
+        .set('Authorization', `Bearer ${expiredToken}`);
+
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('TOKEN_EXPIRED');
     });
   });
 });

@@ -10,6 +10,7 @@ import type {
 
 export interface QueryOptions {
   transaction?: Transaction;
+  lock?: FindOptions['lock'];
 }
 
 export class BaseRepository<T extends Model> {

@@ -16,6 +16,14 @@ function catalogRbac(req: Request, res: Response, next: NextFunction): void {
   opsOrSuperAdmin(req, res, next);
 }
 
+function flightsRbac(req: Request, res: Response, next: NextFunction): void {
+  if (req.method === 'POST' && /^\/\d+\/irops-notify\/?$/.test(req.path)) {
+    allAdminRoles(req, res, next);
+    return;
+  }
+  catalogRbac(req, res, next);
+}
+
 // Baseline guard: only admin/staff roles may access any /admin/* route
 adminRouter.use(allAdminRoles);
 
@@ -27,7 +35,7 @@ adminRouter.use('/refund-exchange-requests', allAdminRoles);
 adminRouter.use('/airlines', catalogRbac);
 adminRouter.use('/airports', catalogRbac);
 adminRouter.use('/aircrafts', catalogRbac);
-adminRouter.use('/flights', catalogRbac);
+adminRouter.use('/flights', flightsRbac);
 adminRouter.use('/vouchers', catalogRbac);
 
 adminRouter.use('/reports', superAdminOnly);
