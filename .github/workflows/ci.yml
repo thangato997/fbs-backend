@@ -15,7 +15,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: false
+          submodules: true
 
       - name: Skip CI until BE-01 initializes package.json
         if: ${{ hashFiles('package.json') == '' }}
