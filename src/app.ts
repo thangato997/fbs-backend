@@ -4,6 +4,8 @@ import helmet from 'helmet';
 import { env } from './config/env.js';
 import { i18nMiddleware } from './config/i18n.js';
 import { createSwaggerRouter } from './config/swagger.js';
+import { UserRole } from './database/models/User.model.js';
+import { authenticateJwt, requireRoles } from './middlewares/auth.js';
 import { errorHandler } from './middlewares/errorHandler.js';
 import { notFoundHandler } from './middlewares/notFound.js';
 import { requestIdMiddleware } from './middlewares/requestId.js';
@@ -39,11 +41,16 @@ export function createApp(): Express {
   const apiV1 = Router();
   apiV1.use(commonRouter);
   apiV1.use('/auth', authRouter);
-  apiV1.use('/member', memberRouter);
+  apiV1.use(
+    '/member',
+    authenticateJwt,
+    requireRoles(UserRole.MEMBER, UserRole.CS_STAFF, UserRole.OPS_ADMIN, UserRole.SUPER_ADMIN),
+    memberRouter,
+  );
   apiV1.use('/public/flights', flightRouter);
   apiV1.use('/public/bookings', bookingRouter);
   apiV1.use('/payments', paymentRouter);
-  apiV1.use('/admin', adminRouter);
+  apiV1.use('/admin', authenticateJwt, adminRouter);
 
   app.use('/api/v1', apiV1);
 

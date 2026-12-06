@@ -1,0 +1,275 @@
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import { Op, Transaction } from 'sequelize';
+import { env } from '../../config/env.js';
+import {
+  AuthTokenType,
+  authTokenRepository,
+  sequelize,
+  toSafeId,
+  type User,
+  UserRole,
+  UserStatus,
+  userRepository,
+} from '../../database/index.js';
+import { AppError } from '../common/apiResponse.js';
+import type { LoginInput, RefreshInput, RegisterInput } from './auth.schema.js';
+import { jwtService } from './jwt.service.js';
+
+const LOCKOUT_MAX_ATTEMPTS = 5;
+const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
+const OTP_TTL_SECONDS = 180;
+const OTP_RESEND_SECONDS = 60;
+const OTP_MAX_ATTEMPTS_PER_HOUR = 5;
+
+export interface UserSummaryDto {
+  id: number;
+  email: string;
+  phone: string | null;
+  fullName: string;
+  role: UserRole;
+  status: UserStatus;
+  loyaltyPoints: number;
+}
+
+export interface AuthTokenData {
+  accessToken: string;
+  refreshToken: string;
+  tokenType: 'Bearer';
+  expiresIn: number;
+  user: UserSummaryDto;
+}
+
+export interface OtpChallengeData {
+  identifier: string;
+  maskedDestination: string;
+  channel: 'SMS' | 'EMAIL';
+  otpExpiresInSeconds: number;
+  otpExpiresAt: string;
+  resendAvailableInSeconds: number;
+  maxAttemptsPerHour: number;
+  attemptsRemainingInHour: number;
+}
+
+function toUserSummary(user: User): UserSummaryDto {
+  return {
+    id: toSafeId(user.id),
+    email: user.email,
+    phone: user.phone ?? null,
+    fullName: user.fullName,
+    role: user.role,
+    status: user.status,
+    loyaltyPoints: Number(user.loyaltyPoints ?? 0),
+  };
+}
+
+function maskPhone(phone: string): string {
+  if (phone.length <= 6) {
+    return `${phone.slice(0, 2)}***`;
+  }
+  return `${phone.slice(0, 4)}***${phone.slice(-3)}`;
+}
+
+export class AuthService {
+  async register(input: RegisterInput): Promise<OtpChallengeData> {
+    const email = input.email.trim().toLowerCase();
+    const phone = input.phone.trim();
+    const fullName = input.fullName.trim();
+
+    const [existingByEmail, existingByPhone] = await Promise.all([
+      userRepository.findByEmail(email),
+      userRepository.findByPhone(phone),
+    ]);
+
+    if (existingByEmail) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_FAILED',
+        details: [{ field: 'email', reason: 'Email is already registered.' }],
+      });
+    }
+
+    if (existingByPhone) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_FAILED',
+        details: [{ field: 'phone', reason: 'Phone number is already registered.' }],
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(input.password, env.BCRYPT_ROUNDS);
+    const otpCode = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = jwtService.hashToken(otpCode);
+    const otpExpiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000);
+
+    await sequelize.transaction(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const user = await userRepository.create(
+          {
+            email,
+            phone,
+            passwordHash,
+            fullName,
+            role: UserRole.MEMBER,
+            status: UserStatus.PENDING_VERIFY,
+            failedAttempts: 0,
+            lockedUntil: null,
+            loyaltyPoints: 0,
+          },
+          { transaction },
+        );
+
+        await authTokenRepository.create(
+          {
+            userId: toSafeId(user.id),
+            tokenType: AuthTokenType.OTP_VERIFY,
+            tokenHash: otpHash,
+            expiresAt: otpExpiresAt,
+          },
+          { transaction },
+        );
+      },
+    );
+
+    return {
+      identifier: phone,
+      maskedDestination: maskPhone(phone),
+      channel: 'SMS',
+      otpExpiresInSeconds: OTP_TTL_SECONDS,
+      otpExpiresAt: otpExpiresAt.toISOString(),
+      resendAvailableInSeconds: OTP_RESEND_SECONDS,
+      maxAttemptsPerHour: OTP_MAX_ATTEMPTS_PER_HOUR,
+      attemptsRemainingInHour: OTP_MAX_ATTEMPTS_PER_HOUR - 1,
+    };
+  }
+
+  async login(input: LoginInput): Promise<AuthTokenData> {
+    const identifier = input.identifier.trim();
+    const user = identifier.includes('@')
+      ? await userRepository.findByEmail(identifier.toLowerCase())
+      : await userRepository.findByPhone(identifier);
+
+    if (!user) {
+      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+    }
+
+    const now = Date.now();
+    if (user.lockedUntil && user.lockedUntil.getTime() > now) {
+      throw new AppError({ statusCode: 423, code: 'ACCOUNT_LOCKED' });
+    }
+
+    if (user.status === UserStatus.DISABLED || user.status === UserStatus.PENDING_VERIFY) {
+      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+    }
+
+    const isPasswordValid = await bcrypt.compare(input.password, user.passwordHash);
+    const userId = toSafeId(user.id);
+
+    if (!isPasswordValid) {
+      const nextFailedAttempts = (user.failedAttempts ?? 0) + 1;
+      const shouldLock = nextFailedAttempts >= LOCKOUT_MAX_ATTEMPTS;
+
+      await userRepository.updateWhere(
+        {
+          failedAttempts: nextFailedAttempts,
+          lockedUntil: shouldLock ? new Date(now + LOCKOUT_DURATION_MS) : null,
+          status: shouldLock ? UserStatus.LOCKED : user.status,
+        },
+        { id: userId },
+      );
+
+      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+    }
+
+    if (user.failedAttempts > 0 || user.lockedUntil || user.status === UserStatus.LOCKED) {
+      await userRepository.updateWhere(
+        {
+          failedAttempts: 0,
+          lockedUntil: null,
+          status: UserStatus.ACTIVE,
+        },
+        { id: userId },
+      );
+      user.failedAttempts = 0;
+      user.lockedUntil = null;
+      user.status = UserStatus.ACTIVE;
+    }
+
+    return this.issueTokenPair(user);
+  }
+
+  async refresh(input: RefreshInput): Promise<AuthTokenData> {
+    jwtService.verifyRefreshToken(input.refreshToken);
+    const tokenHash = jwtService.hashToken(input.refreshToken);
+
+    return sequelize.transaction(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const storedToken = await authTokenRepository.findActiveToken(
+          tokenHash,
+          AuthTokenType.REFRESH,
+          { transaction },
+        );
+
+        if (!storedToken) {
+          throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+        }
+
+        const now = new Date();
+        const updatedCount = await authTokenRepository.updateWhere(
+          { usedAt: now, revokedAt: now },
+          {
+            id: toSafeId(storedToken.id),
+            usedAt: { [Op.is]: null },
+            revokedAt: { [Op.is]: null },
+          },
+          { transaction },
+        );
+
+        if (updatedCount !== 1) {
+          throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+        }
+
+        const user = await userRepository.findById(toSafeId(storedToken.userId), { transaction });
+        if (!user || user.status !== UserStatus.ACTIVE) {
+          throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+        }
+
+        return this.issueTokenPair(user, transaction);
+      },
+    );
+  }
+
+  private async issueTokenPair(user: User, transaction?: Transaction): Promise<AuthTokenData> {
+    const userId = toSafeId(user.id);
+    const claims = {
+      id: userId,
+      email: user.email,
+      role: user.role,
+    };
+
+    const accessToken = jwtService.signAccessToken(claims);
+    const { token: refreshToken, expiresAt } = jwtService.signRefreshToken(claims);
+
+    await authTokenRepository.create(
+      {
+        userId,
+        tokenType: AuthTokenType.REFRESH,
+        tokenHash: jwtService.hashToken(refreshToken),
+        expiresAt,
+      },
+      transaction ? { transaction } : undefined,
+    );
+
+    return {
+      accessToken,
+      refreshToken,
+      tokenType: 'Bearer',
+      expiresIn: env.JWT_ACCESS_EXPIRES_IN,
+      user: toUserSummary(user),
+    };
+  }
+}
+
+export const authService = new AuthService();
