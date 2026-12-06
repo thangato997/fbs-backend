@@ -18,6 +18,10 @@ const envSchema = z.object({
   REDIS_HOST: z.string().default('localhost'),
   REDIS_PORT: z.coerce.number().int().min(1).max(65535).default(6379),
   REDIS_PASSWORD: z.string().default(''),
+  ENCRYPTION_KEY: z
+    .string()
+    .regex(/^[0-9a-fA-F]{64}$/, 'ENCRYPTION_KEY must be a 64-character hex string (32 bytes)')
+    .default('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'),
 });
 
 export type Env = z.infer<typeof envSchema>;
