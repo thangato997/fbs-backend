@@ -157,6 +157,8 @@ describe('parseEnv production fail-fast guardrails', () => {
       NODE_ENV: 'production',
       ENCRYPTION_KEY: 'a'.repeat(64),
       DB_PASSWORD: 'strong-prod-password',
+      JWT_ACCESS_SECRET: 'prod-access-secret-at-least-32-chars-long',
+      JWT_REFRESH_SECRET: 'prod-refresh-secret-at-least-32-chars-long',
     });
     expect(parsed.NODE_ENV).toBe('production');
     expect(parsed.DB_PASSWORD).toBe('strong-prod-password');
