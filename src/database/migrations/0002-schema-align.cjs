@@ -17,18 +17,12 @@ module.exports = {
         revoked_at  DATETIME(3) NULL,
         created_at  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
         CONSTRAINT fk_auth_tokens_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        CONSTRAINT chk_auth_tokens_type CHECK (token_type IN ('OTP_VERIFY', 'RESET_PASSWORD', 'REFRESH'))
+        CONSTRAINT chk_auth_tokens_type CHECK (token_type IN ('OTP_VERIFY', 'RESET_PASSWORD', 'REFRESH')),
+        INDEX idx_auth_tokens_user_type (user_id, token_type),
+        INDEX idx_auth_tokens_hash (token_hash),
+        INDEX idx_auth_tokens_expires (expires_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_auth_tokens_user_type ON auth_tokens(user_id, token_type);`,
-    );
-    await sequelize.query(
-      `CREATE INDEX idx_auth_tokens_hash ON auth_tokens(token_hash);`,
-    );
-    await sequelize.query(
-      `CREATE INDEX idx_auth_tokens_expires ON auth_tokens(expires_at);`,
-    );
 
     // 2. Align saved_passengers: add document_type & loyalty_card_number
     await sequelize.query(`

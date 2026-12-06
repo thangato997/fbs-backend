@@ -3,7 +3,7 @@ import { env } from '../config/env.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
-const ENCRYPTED_PATTERN = /^[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]+$/i;
+const ENCRYPTED_PATTERN = /^[0-9a-f]{24}:[0-9a-f]{32}:(?:[0-9a-f]{2})*$/i;
 
 function getKeyBuffer(hexKey: string = env.ENCRYPTION_KEY): Buffer {
   return Buffer.from(hexKey, 'hex');
@@ -41,32 +41,34 @@ export class AesGcmCryptoUtil {
   }
 }
 
-export function attachDocumentNumberHooks<
-  T extends { documentNumber?: string | null },
->(modelClass: {
-  addHook(hookType: 'beforeSave', fn: (instance: T) => void): void;
-  addHook(hookType: 'afterFind', fn: (result: T | readonly T[] | null) => void): void;
-}): void {
-  modelClass.addHook('beforeSave', (instance: T) => {
-    if (
-      typeof instance.documentNumber === 'string' &&
-      instance.documentNumber.length > 0 &&
-      !AesGcmCryptoUtil.isEncrypted(instance.documentNumber)
-    ) {
-      instance.documentNumber = AesGcmCryptoUtil.encrypt(instance.documentNumber);
-    }
-  });
+export interface EncryptedColumnTarget {
+  getDataValue(key: 'documentNumber'): string | null | undefined;
+  setDataValue(key: 'documentNumber', value: string | null): void;
+}
 
-  modelClass.addHook('afterFind', (result: T | readonly T[] | null) => {
-    if (!result) return;
-    const items = Array.isArray(result) ? result : [result];
-    for (const item of items) {
-      if (
-        typeof item.documentNumber === 'string' &&
-        AesGcmCryptoUtil.isEncrypted(item.documentNumber)
-      ) {
-        item.documentNumber = AesGcmCryptoUtil.decrypt(item.documentNumber);
+/**
+ * Column descriptor for `documentNumber` that transparently encrypts on set
+ * and decrypts on get across `create`, `bulkCreate`, `update`, `include`, and `toJSON`.
+ */
+export function encryptedDocumentNumberColumn(fieldName = 'document_number') {
+  return {
+    field: fieldName,
+    get(this: EncryptedColumnTarget): string | null | undefined {
+      const raw = this.getDataValue('documentNumber');
+      if (typeof raw === 'string' && AesGcmCryptoUtil.isEncrypted(raw)) {
+        return AesGcmCryptoUtil.decrypt(raw);
       }
-    }
-  });
+      return raw;
+    },
+    set(this: EncryptedColumnTarget, value: string | null | undefined): void {
+      if (value === undefined) {
+        return;
+      }
+      if (typeof value === 'string' && value.length > 0 && !AesGcmCryptoUtil.isEncrypted(value)) {
+        this.setDataValue('documentNumber', AesGcmCryptoUtil.encrypt(value));
+      } else {
+        this.setDataValue('documentNumber', value);
+      }
+    },
+  };
 }

@@ -1,4 +1,4 @@
-import { Op, type Transaction } from 'sequelize';
+import { Op, QueryTypes, type Transaction } from 'sequelize';
 import {
   Booking,
   BookingAncillary,
@@ -17,6 +17,61 @@ export class PromotionRepository extends BaseRepository<Promotion> {
 
   async findByCode(code: string, options?: QueryOptions): Promise<Promotion | null> {
     return this.findOne({ code }, options);
+  }
+
+  /**
+   * Atomically increments `used_count` within a booking transaction (AGENTS.md §4).
+   * Returns true iff the promotion is active, within validity dates, and below `usage_limit`.
+   */
+  async incrementUsedCountAtomic(
+    promotionId: number,
+    transaction: Transaction,
+  ): Promise<boolean> {
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('Promotion model is not bound to a Sequelize instance');
+    }
+
+    const [, metadata] = await sequelize.query(
+      `UPDATE promotions
+       SET used_count = used_count + 1
+       WHERE id = :id
+         AND is_active = 1
+         AND used_count < usage_limit
+         AND start_date <= UTC_TIMESTAMP(3)
+         AND end_date >= UTC_TIMESTAMP(3)`,
+      {
+        replacements: { id: promotionId },
+        type: QueryTypes.UPDATE,
+        transaction,
+      },
+    );
+    return Number(metadata) === 1;
+  }
+
+  /**
+   * Atomically decrements `used_count` on booking EXPIRED/CANCELLED (AGENTS.md §4).
+   */
+  async decrementUsedCountAtomic(
+    promotionId: number,
+    transaction: Transaction,
+  ): Promise<boolean> {
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('Promotion model is not bound to a Sequelize instance');
+    }
+
+    const [, metadata] = await sequelize.query(
+      `UPDATE promotions
+       SET used_count = GREATEST(0, used_count - 1)
+       WHERE id = :id`,
+      {
+        replacements: { id: promotionId },
+        type: QueryTypes.UPDATE,
+        transaction,
+      },
+    );
+    return Number(metadata) === 1;
   }
 }
 
@@ -69,9 +124,9 @@ export class BookingSegmentRepository extends BaseRepository<BookingSegment> {
 
   async findByBookingId(bookingId: number, options?: QueryOptions): Promise<BookingSegment[]> {
     return this.findAll({
+      ...options,
       where: { bookingId },
       order: [['segmentOrder', 'ASC']],
-      ...options,
     });
   }
 }
@@ -83,9 +138,9 @@ export class BookingPassengerRepository extends BaseRepository<BookingPassenger>
 
   async findByBookingId(bookingId: number, options?: QueryOptions): Promise<BookingPassenger[]> {
     return this.findAll({
+      ...options,
       where: { bookingId },
       order: [['id', 'ASC']],
-      ...options,
     });
   }
 }

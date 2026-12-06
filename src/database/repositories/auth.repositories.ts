@@ -28,9 +28,9 @@ export class SavedPassengerRepository extends BaseRepository<SavedPassenger> {
 
   async findByUserId(userId: number, options?: QueryOptions): Promise<SavedPassenger[]> {
     return this.findAll({
+      ...options,
       where: { userId },
       order: [['id', 'ASC']],
-      ...options,
     });
   }
 }
@@ -55,6 +55,24 @@ export class AuthTokenRepository extends BaseRepository<AuthToken> {
       },
       options,
     );
+  }
+
+  async findActiveByUserAndType(
+    userId: number,
+    tokenType: AuthTokenType,
+    options?: QueryOptions,
+  ): Promise<AuthToken[]> {
+    return this.findAll({
+      ...options,
+      where: {
+        userId,
+        tokenType,
+        usedAt: { [Op.is]: null },
+        revokedAt: { [Op.is]: null },
+        expiresAt: { [Op.gt]: new Date() },
+      },
+      order: [['createdAt', 'DESC']],
+    });
   }
 
   async revokeAllForUser(

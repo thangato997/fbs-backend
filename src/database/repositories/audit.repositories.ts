@@ -20,9 +20,9 @@ export class AuditLogRepository {
     options?: Omit<FindOptions<AuditLog>, 'where'>,
   ): Promise<AuditLog[]> {
     return AuditLog.findAll({
+      ...options,
       where: { entityName, entityId },
       order: [['createdAt', 'DESC']],
-      ...options,
     });
   }
 }

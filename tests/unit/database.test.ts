@@ -1,7 +1,19 @@
-import { describe, expect, it } from 'vitest';
+import { QueryTypes, type Options, type Transaction } from 'sequelize';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parseEnv } from '../../src/config/env.js';
 import {
   AesGcmCryptoUtil,
+  airportRepository,
+  auditLogRepository,
+  authTokenRepository,
+  AuthTokenType,
+  BookingPassenger,
   FlightFareClass,
+  flightFareClassRepository,
+  PassengerGender,
+  PassengerType,
+  promotionRepository,
+  SavedPassenger,
   SeatInventory,
   sequelize,
   toSafeId,
@@ -10,8 +22,9 @@ import {
 
 describe('database configuration & models (BE-02)', () => {
   it('configures Sequelize with UTC timezone and mysql2 decimal/date safety', () => {
-    expect(sequelize.options.timezone).toBe('+00:00');
-    expect(sequelize.options.dialectOptions).toMatchObject({
+    const seqOptions = (sequelize as unknown as { options: Options }).options;
+    expect(seqOptions.timezone).toBe('+00:00');
+    expect(seqOptions.dialectOptions).toMatchObject({
       decimalNumbers: false,
       dateStrings: false,
     });
@@ -47,7 +60,7 @@ describe('database configuration & models (BE-02)', () => {
   });
 });
 
-describe('AesGcmCryptoUtil', () => {
+describe('AesGcmCryptoUtil & passenger documentNumber encryption', () => {
   it('encrypts with a fresh 12-byte IV per write and decrypts back to plaintext', () => {
     const plain = '079095001234';
     const c1 = AesGcmCryptoUtil.encrypt(plain);
@@ -57,6 +70,96 @@ describe('AesGcmCryptoUtil', () => {
     expect(AesGcmCryptoUtil.isEncrypted(c1)).toBe(true);
     expect(AesGcmCryptoUtil.decrypt(c1)).toBe(plain);
     expect(AesGcmCryptoUtil.decrypt(c2)).toBe(plain);
+  });
+
+  it('handles empty strings and rejects tampered ciphertexts', () => {
+    const encryptedEmpty = AesGcmCryptoUtil.encrypt('');
+    expect(AesGcmCryptoUtil.isEncrypted(encryptedEmpty)).toBe(true);
+    expect(AesGcmCryptoUtil.decrypt(encryptedEmpty)).toBe('');
+
+    const encrypted = AesGcmCryptoUtil.encrypt('C9812345');
+    const [iv, tag, data] = encrypted.split(':') as [string, string, string];
+    const tamperedTag = `${tag.slice(0, -1)}${tag.endsWith('0') ? '1' : '0'}`;
+    expect(() => AesGcmCryptoUtil.decrypt(`${iv}:${tamperedTag}:${data}`)).toThrow();
+  });
+
+  it('encrypts documentNumber in dataValues and decrypts via getter/toJSON without dirtying hydrated records', () => {
+    const plainDoc = '079095001234';
+    const saved = SavedPassenger.build({
+      userId: 1,
+      title: 'MR',
+      lastName: 'NGUYEN',
+      firstName: 'VAN AN',
+      gender: PassengerGender.MALE,
+      dob: '1995-08-15',
+      documentNumber: plainDoc,
+    });
+
+    const rawEncrypted = saved.getDataValue('documentNumber');
+    expect(typeof rawEncrypted).toBe('string');
+    expect(rawEncrypted).not.toBe(plainDoc);
+    expect(AesGcmCryptoUtil.isEncrypted(rawEncrypted as string)).toBe(true);
+    expect(saved.documentNumber).toBe(plainDoc);
+    expect(saved.toJSON().documentNumber).toBe(plainDoc);
+
+    const hydrated = BookingPassenger.build(
+      {
+        bookingId: 10,
+        passengerType: PassengerType.ADT,
+        title: 'MR',
+        lastName: 'NGUYEN',
+        firstName: 'VAN AN',
+        dob: '1995-08-15',
+        gender: PassengerGender.MALE,
+        documentNumber: rawEncrypted as string,
+      },
+      { isNewRecord: false, raw: true },
+    );
+
+    expect(hydrated.documentNumber).toBe(plainDoc);
+    expect(hydrated.changed()).toBe(false);
+  });
+
+  it('preserves null documentNumber without encrypting', () => {
+    const pax = BookingPassenger.build({
+      bookingId: 10,
+      passengerType: PassengerType.INF,
+      title: 'MISS',
+      lastName: 'NGUYEN',
+      firstName: 'BE',
+      dob: '2025-01-10',
+      gender: PassengerGender.FEMALE,
+      documentNumber: null,
+    });
+    expect(pax.getDataValue('documentNumber')).toBeNull();
+    expect(pax.documentNumber).toBeNull();
+  });
+});
+
+describe('parseEnv production fail-fast guardrails', () => {
+  it('rejects default ENCRYPTION_KEY and default DB_PASSWORD when NODE_ENV=production', () => {
+    expect(() =>
+      parseEnv({
+        NODE_ENV: 'production',
+      }),
+    ).toThrow(/ENCRYPTION_KEY/);
+
+    expect(() =>
+      parseEnv({
+        NODE_ENV: 'production',
+        ENCRYPTION_KEY: 'a'.repeat(64),
+      }),
+    ).toThrow(/DB_PASSWORD/);
+  });
+
+  it('accepts explicit production secrets', () => {
+    const parsed = parseEnv({
+      NODE_ENV: 'production',
+      ENCRYPTION_KEY: 'a'.repeat(64),
+      DB_PASSWORD: 'strong-prod-password',
+    });
+    expect(parsed.NODE_ENV).toBe('production');
+    expect(parsed.DB_PASSWORD).toBe('strong-prod-password');
   });
 });
 
@@ -69,5 +172,83 @@ describe('DTO precision helpers', () => {
   it('validates safe integer IDs', () => {
     expect(toSafeId('42')).toBe(42);
     expect(() => toSafeId('9007199254740993')).toThrow(RangeError);
+  });
+});
+
+describe('repositories & atomic helpers', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('AirportRepository.searchByKeyword escapes LIKE wildcards, uses IATA prefix, and clamps limit', async () => {
+    const findAllSpy = vi.spyOn(airportRepository, 'findAll').mockResolvedValue([]);
+
+    expect(await airportRepository.searchByKeyword('   ')).toEqual([]);
+    expect(findAllSpy).not.toHaveBeenCalled();
+
+    await airportRepository.searchByKeyword('sg_n%', 200);
+    expect(findAllSpy).toHaveBeenCalledTimes(1);
+    const callArg = findAllSpy.mock.calls[0]?.[0];
+    expect(callArg?.limit).toBe(50);
+    expect(JSON.stringify(callArg?.where)).toContain('SG\\\\_N\\\\%');
+  });
+
+  it('AuthTokenRepository.findActiveByUserAndType scopes active tokens by userId and tokenType', async () => {
+    const findAllSpy = vi.spyOn(authTokenRepository, 'findAll').mockResolvedValue([]);
+    await authTokenRepository.findActiveByUserAndType(7, AuthTokenType.OTP_VERIFY);
+
+    expect(findAllSpy).toHaveBeenCalledTimes(1);
+    const callArg = findAllSpy.mock.calls[0]?.[0];
+    expect(callArg?.where).toMatchObject({
+      userId: 7,
+      tokenType: AuthTokenType.OTP_VERIFY,
+    });
+  });
+
+  it('FlightFareClassRepository atomic seat helpers execute parameterized UPDATE queries', async () => {
+    const fakeTx = {} as Transaction;
+    const querySpy = vi.spyOn(sequelize, 'query').mockResolvedValue([[], 1] as never);
+
+    const decremented = await flightFareClassRepository.decrementSeatsAvailable(12, 2, 0, fakeTx);
+    expect(decremented).toBe(true);
+    expect(querySpy).toHaveBeenCalledWith(
+      expect.stringContaining('seats_available = seats_available - :count'),
+      expect.objectContaining({
+        replacements: { id: 12, count: 2, version: 0 },
+        type: QueryTypes.UPDATE,
+        transaction: fakeTx,
+      }),
+    );
+
+    const incremented = await flightFareClassRepository.incrementSeatsAvailable(12, 2, fakeTx);
+    expect(incremented).toBe(true);
+    await expect(
+      flightFareClassRepository.decrementSeatsAvailable(12, 0, 0, fakeTx),
+    ).rejects.toThrow(RangeError);
+  });
+
+  it('PromotionRepository atomic voucher helpers enforce usage_limit and UTC window', async () => {
+    const fakeTx = {} as Transaction;
+    const querySpy = vi.spyOn(sequelize, 'query').mockResolvedValue([[], 0] as never);
+
+    const claimed = await promotionRepository.incrementUsedCountAtomic(99, fakeTx);
+    expect(claimed).toBe(false);
+    expect(querySpy).toHaveBeenCalledWith(
+      expect.stringContaining('used_count < usage_limit'),
+      expect.objectContaining({
+        replacements: { id: 99 },
+        type: QueryTypes.UPDATE,
+        transaction: fakeTx,
+      }),
+    );
+
+    querySpy.mockResolvedValueOnce([[], 1] as never);
+    const released = await promotionRepository.decrementUsedCountAtomic(99, fakeTx);
+    expect(released).toBe(true);
+  });
+
+  it('AuditLogRepository enforces append-only surface without update/delete methods', () => {
+    expect('updateWhere' in auditLogRepository).toBe(false);
+    expect('deleteWhere' in auditLogRepository).toBe(false);
   });
 });

@@ -8,7 +8,7 @@ import {
   type NonAttribute,
   type Sequelize,
 } from 'sequelize';
-import { attachDocumentNumberHooks } from '../crypto.js';
+import { encryptedDocumentNumberColumn } from '../crypto.js';
 import type { User } from './User.model.js';
 
 export enum PassengerGender {
@@ -61,7 +61,11 @@ export function initSavedPassengerModel(sequelize: Sequelize): typeof SavedPasse
         defaultValue: DocumentType.PASSPORT,
         field: 'document_type',
       },
-      documentNumber: { type: DataTypes.STRING(255), allowNull: true, field: 'document_number' },
+      documentNumber: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+        ...encryptedDocumentNumberColumn('document_number'),
+      },
       passportExpiry: { type: DataTypes.DATEONLY, allowNull: true, field: 'passport_expiry' },
       loyaltyCardNumber: { type: DataTypes.STRING(40), allowNull: true, field: 'loyalty_card_number' },
       createdAt: { type: DataTypes.DATE(3), allowNull: false, defaultValue: DataTypes.NOW, field: 'created_at' },
@@ -73,6 +77,5 @@ export function initSavedPassengerModel(sequelize: Sequelize): typeof SavedPasse
       underscored: true,
     },
   );
-  attachDocumentNumberHooks(SavedPassenger);
   return SavedPassenger;
 }

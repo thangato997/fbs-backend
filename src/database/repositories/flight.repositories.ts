@@ -1,4 +1,4 @@
-import { Op } from 'sequelize';
+import { Op, QueryTypes, type Transaction } from 'sequelize';
 import {
   Aircraft,
   Airline,
@@ -29,17 +29,28 @@ export class AirportRepository extends BaseRepository<Airport> {
     return this.findOne({ codeIata }, options);
   }
 
-  async searchByKeyword(keyword: string, limit = 10): Promise<Airport[]> {
-    const pattern = `%${keyword.trim()}%`;
+  async searchByKeyword(
+    keyword: string,
+    limit = 10,
+    options?: QueryOptions,
+  ): Promise<Airport[]> {
+    const trimmed = keyword.trim();
+    if (trimmed.length === 0) {
+      return [];
+    }
+    const escaped = trimmed.replace(/[\\%_]/g, '\\$&');
+    const clampedLimit = Math.min(Math.max(1, Math.trunc(limit)), 50);
+
     return this.findAll({
+      ...options,
       where: {
         [Op.or]: [
-          { codeIata: { [Op.like]: pattern } },
-          { cityName: { [Op.like]: pattern } },
-          { airportName: { [Op.like]: pattern } },
+          { codeIata: { [Op.like]: `${escaped.toUpperCase()}%` } },
+          { cityName: { [Op.like]: `%${escaped}%` } },
+          { airportName: { [Op.like]: `%${escaped}%` } },
         ],
       },
-      limit,
+      limit: clampedLimit,
       order: [['codeIata', 'ASC']],
     });
   }
@@ -58,6 +69,7 @@ export class FlightRepository extends BaseRepository<Flight> {
 
   async findWithDetails(id: number, options?: QueryOptions): Promise<Flight | null> {
     return this.findById(id, {
+      ...options,
       include: [
         { model: Airline, as: 'airline' },
         { model: Aircraft, as: 'aircraft' },
@@ -65,7 +77,6 @@ export class FlightRepository extends BaseRepository<Flight> {
         { model: Airport, as: 'arrivalAirport' },
         { model: FlightFareClass, as: 'fareClasses' },
       ],
-      ...options,
     });
   }
 }
@@ -77,10 +88,74 @@ export class FlightFareClassRepository extends BaseRepository<FlightFareClass> {
 
   async findByFlightId(flightId: number, options?: QueryOptions): Promise<FlightFareClass[]> {
     return this.findAll({
+      ...options,
       where: { flightId },
       order: [['baseFare', 'ASC']],
-      ...options,
     });
+  }
+
+  /**
+   * Atomically decrements `seats_available` with optimistic version check (AGENTS.md §4).
+   * Returns true iff exactly 1 row was updated.
+   */
+  async decrementSeatsAvailable(
+    fareClassId: number,
+    count: number,
+    expectedVersion: number,
+    transaction: Transaction,
+  ): Promise<boolean> {
+    if (!Number.isInteger(count) || count <= 0) {
+      throw new RangeError(`Seat decrement count must be a positive integer, got: ${count}`);
+    }
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('FlightFareClass model is not bound to a Sequelize instance');
+    }
+
+    const [, metadata] = await sequelize.query(
+      `UPDATE flight_fare_classes
+       SET seats_available = seats_available - :count,
+           version = version + 1
+       WHERE id = :id
+         AND seats_available >= :count
+         AND version = :version`,
+      {
+        replacements: { id: fareClassId, count, version: expectedVersion },
+        type: QueryTypes.UPDATE,
+        transaction,
+      },
+    );
+    return Number(metadata) === 1;
+  }
+
+  /**
+   * Atomically releases `seats_available` on booking expiry or cancellation.
+   */
+  async incrementSeatsAvailable(
+    fareClassId: number,
+    count: number,
+    transaction: Transaction,
+  ): Promise<boolean> {
+    if (!Number.isInteger(count) || count <= 0) {
+      throw new RangeError(`Seat increment count must be a positive integer, got: ${count}`);
+    }
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('FlightFareClass model is not bound to a Sequelize instance');
+    }
+
+    const [, metadata] = await sequelize.query(
+      `UPDATE flight_fare_classes
+       SET seats_available = LEAST(seats_capacity, seats_available + :count),
+           version = version + 1
+       WHERE id = :id`,
+      {
+        replacements: { id: fareClassId, count },
+        type: QueryTypes.UPDATE,
+        transaction,
+      },
+    );
+    return Number(metadata) === 1;
   }
 }
 
@@ -102,10 +177,23 @@ export class SeatInventoryRepository extends BaseRepository<SeatInventory> {
     options?: QueryOptions,
   ): Promise<SeatInventory[]> {
     return this.findAll({
+      ...options,
       where: { flightId, status: SeatStatus.AVAILABLE },
       order: [['seatNumber', 'ASC']],
-      ...options,
     });
+  }
+
+  /**
+   * Updates seat status using `instance.save()` so Sequelize `version` optimistic locking
+   * throws `OptimisticLockError` on concurrent seat contention.
+   */
+  async updateStatusOptimistic(
+    seat: SeatInventory,
+    nextStatus: SeatStatus,
+    transaction: Transaction,
+  ): Promise<SeatInventory> {
+    seat.status = nextStatus;
+    return seat.save({ transaction });
   }
 }
 

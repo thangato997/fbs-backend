@@ -31,9 +31,9 @@ export class RefundExchangeRequestRepository extends BaseRepository<RefundExchan
     options?: QueryOptions,
   ): Promise<RefundExchangeRequest[]> {
     return this.findAll({
+      ...options,
       where: { bookingId },
       order: [['createdAt', 'DESC']],
-      ...options,
     });
   }
 }

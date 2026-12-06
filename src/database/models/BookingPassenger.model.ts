@@ -8,7 +8,7 @@ import {
   type NonAttribute,
   type Sequelize,
 } from 'sequelize';
-import { attachDocumentNumberHooks } from '../crypto.js';
+import { encryptedDocumentNumberColumn } from '../crypto.js';
 import type { Booking } from './Booking.model.js';
 import type { BookingAncillary } from './BookingAncillary.model.js';
 import type { PassengerGender } from './SavedPassenger.model.js';
@@ -56,7 +56,11 @@ export function initBookingPassengerModel(sequelize: Sequelize): typeof BookingP
       dob: { type: DataTypes.DATEONLY, allowNull: false },
       gender: { type: DataTypes.STRING(10), allowNull: false },
       nationality: { type: DataTypes.CHAR(2), allowNull: false, defaultValue: 'VN' },
-      documentNumber: { type: DataTypes.STRING(255), allowNull: true, field: 'document_number' },
+      documentNumber: {
+        type: DataTypes.STRING(255),
+        allowNull: true,
+        ...encryptedDocumentNumberColumn('document_number'),
+      },
       passportExpiry: { type: DataTypes.DATEONLY, allowNull: true, field: 'passport_expiry' },
       accompanyingAdtId: {
         type: DataTypes.BIGINT.UNSIGNED,
@@ -71,6 +75,5 @@ export function initBookingPassengerModel(sequelize: Sequelize): typeof BookingP
       underscored: true,
     },
   );
-  attachDocumentNumberHooks(BookingPassenger);
   return BookingPassenger;
 }

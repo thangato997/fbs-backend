@@ -39,10 +39,10 @@ module.exports = {
         passport_expiry   DATE NULL,
         created_at        DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
         CONSTRAINT fk_saved_passengers_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        CONSTRAINT chk_saved_passengers_gender CHECK (gender IN ('MALE', 'FEMALE', 'OTHER'))
+        CONSTRAINT chk_saved_passengers_gender CHECK (gender IN ('MALE', 'FEMALE', 'OTHER')),
+        INDEX idx_saved_passengers_user (user_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(`CREATE INDEX idx_saved_passengers_user ON saved_passengers(user_id);`);
 
     // 2. AIRLINES, AIRPORTS, AIRCRAFTS
     await sequelize.query(`
@@ -62,10 +62,10 @@ module.exports = {
         city_name     VARCHAR(100) NOT NULL,
         airport_name  VARCHAR(150) NOT NULL,
         country_code  CHAR(2) NOT NULL,
-        timezone      VARCHAR(50) NOT NULL
+        timezone      VARCHAR(50) NOT NULL,
+        INDEX idx_airports_search (code_iata, city_name)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(`CREATE INDEX idx_airports_search ON airports(code_iata, city_name);`);
 
     await sequelize.query(`
       CREATE TABLE aircrafts (
@@ -101,12 +101,10 @@ module.exports = {
         CONSTRAINT fk_flights_arr_airport FOREIGN KEY (arrival_airport_id) REFERENCES airports(id) ON DELETE RESTRICT,
         CONSTRAINT chk_flight_status CHECK (status IN ('ON_TIME', 'DELAYED', 'CANCELLED', 'DEPARTED')),
         CONSTRAINT chk_flight_airports CHECK (departure_airport_id <> arrival_airport_id),
-        CONSTRAINT chk_flight_times CHECK (arrival_time > departure_time)
+        CONSTRAINT chk_flight_times CHECK (arrival_time > departure_time),
+        INDEX idx_flights_search (departure_airport_id, arrival_airport_id, departure_time, status)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_flights_search ON flights(departure_airport_id, arrival_airport_id, departure_time, status);`,
-    );
 
     await sequelize.query(`
       CREATE TABLE flight_fare_classes (
@@ -131,8 +129,12 @@ module.exports = {
         CONSTRAINT uq_flight_fare_code UNIQUE (flight_id, class_code),
         CONSTRAINT chk_fare_cabin CHECK (cabin_class IN ('ECONOMY', 'PREMIUM_ECONOMY', 'BUSINESS', 'FIRST')),
         CONSTRAINT chk_fare_base CHECK (base_fare >= 0),
+        CONSTRAINT chk_fare_tax CHECK (tax_amount >= 0),
+        CONSTRAINT chk_fare_surcharge CHECK (surcharge >= 0),
+        CONSTRAINT chk_fare_refund_fee CHECK (refund_fee >= 0),
+        CONSTRAINT chk_fare_exchange_fee CHECK (exchange_fee >= 0),
         CONSTRAINT chk_fare_seats_cap CHECK (seats_capacity >= 0),
-        CONSTRAINT chk_fare_seats_avail CHECK (seats_available >= 0)
+        CONSTRAINT chk_fare_seats_avail CHECK (seats_available >= 0 AND seats_available <= seats_capacity)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
@@ -148,13 +150,13 @@ module.exports = {
         version      BIGINT NOT NULL DEFAULT 0,
         CONSTRAINT fk_seat_inv_flight FOREIGN KEY (flight_id) REFERENCES flights(id) ON DELETE CASCADE,
         CONSTRAINT uq_flight_seat UNIQUE (flight_id, seat_number),
+        CONSTRAINT chk_seat_cabin CHECK (cabin_class IN ('ECONOMY', 'PREMIUM_ECONOMY', 'BUSINESS', 'FIRST')),
         CONSTRAINT chk_seat_type CHECK (seat_type IN ('STANDARD', 'EXTRA_LEGROOM', 'EXIT_ROW', 'FRONT')),
-        CONSTRAINT chk_seat_status CHECK (status IN ('AVAILABLE', 'LOCKED', 'BOOKED', 'BLOCKED'))
+        CONSTRAINT chk_seat_extra_fee CHECK (extra_fee >= 0),
+        CONSTRAINT chk_seat_status CHECK (status IN ('AVAILABLE', 'LOCKED', 'BOOKED', 'BLOCKED')),
+        INDEX idx_seat_inv_flight_status (flight_id, status)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_seat_inv_flight_status ON seat_inventories(flight_id, status);`,
-    );
 
     // 4. PROMOTIONS (VOUCHERS)
     await sequelize.query(`
@@ -173,6 +175,7 @@ module.exports = {
         CONSTRAINT chk_promo_type CHECK (discount_type IN ('FIXED', 'PERCENT')),
         CONSTRAINT chk_promo_value CHECK (discount_value > 0),
         CONSTRAINT chk_promo_limit CHECK (usage_limit > 0),
+        CONSTRAINT chk_promo_used_count CHECK (used_count >= 0 AND used_count <= usage_limit),
         CONSTRAINT chk_promo_dates CHECK (end_date > start_date)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
@@ -209,18 +212,12 @@ module.exports = {
           'CHANGE_REQUESTED', 'EXCHANGED',
           'REFUND_REQUESTED', 'REFUNDED'
         )),
-        CONSTRAINT chk_bookings_grand_total CHECK (grand_total >= 0)
+        CONSTRAINT chk_bookings_grand_total CHECK (grand_total >= 0),
+        INDEX idx_bookings_status_ttl (status, ttl_expires_at),
+        INDEX idx_bookings_user (user_id, created_at DESC),
+        INDEX idx_bookings_contact_email (contact_email)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_bookings_status_ttl ON bookings(status, ttl_expires_at);`,
-    );
-    await sequelize.query(
-      `CREATE INDEX idx_bookings_user ON bookings(user_id, created_at DESC);`,
-    );
-    await sequelize.query(
-      `CREATE INDEX idx_bookings_contact_email ON bookings(contact_email);`,
-    );
 
     await sequelize.query(`
       CREATE TABLE booking_segments (
@@ -232,12 +229,10 @@ module.exports = {
         CONSTRAINT fk_bseg_booking FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
         CONSTRAINT fk_bseg_flight FOREIGN KEY (flight_id) REFERENCES flights(id) ON DELETE RESTRICT,
         CONSTRAINT fk_bseg_fare_class FOREIGN KEY (fare_class_id) REFERENCES flight_fare_classes(id) ON DELETE RESTRICT,
-        CONSTRAINT chk_bseg_order CHECK (segment_order >= 1)
+        CONSTRAINT chk_bseg_order CHECK (segment_order >= 1),
+        INDEX idx_booking_segments_booking (booking_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_booking_segments_booking ON booking_segments(booking_id);`,
-    );
 
     await sequelize.query(`
       CREATE TABLE booking_passengers (
@@ -255,12 +250,11 @@ module.exports = {
         accompanying_adt_id   BIGINT UNSIGNED NULL,
         CONSTRAINT fk_bpax_booking FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE,
         CONSTRAINT fk_bpax_accompanying_adt FOREIGN KEY (accompanying_adt_id) REFERENCES booking_passengers(id) ON DELETE RESTRICT,
-        CONSTRAINT chk_bpax_type CHECK (passenger_type IN ('ADT', 'CHD', 'INF'))
+        CONSTRAINT chk_bpax_type CHECK (passenger_type IN ('ADT', 'CHD', 'INF')),
+        CONSTRAINT chk_bpax_gender CHECK (gender IN ('MALE', 'FEMALE', 'OTHER')),
+        INDEX idx_booking_passengers_booking (booking_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_booking_passengers_booking ON booking_passengers(booking_id);`,
-    );
 
     // Functional index with information_schema.STATISTICS guard (AGENTS.md)
     const [existingStats] = await sequelize.query(`
@@ -323,10 +317,10 @@ module.exports = {
         created_at          DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
         CONSTRAINT fk_payments_booking FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE RESTRICT,
         CONSTRAINT chk_payments_amount CHECK (amount > 0),
-        CONSTRAINT chk_payments_status CHECK (status IN ('PENDING', 'SUCCESS', 'FAILED', 'REFUNDED'))
+        CONSTRAINT chk_payments_status CHECK (status IN ('PENDING', 'SUCCESS', 'FAILED', 'REFUNDED')),
+        INDEX idx_payments_booking (booking_id)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(`CREATE INDEX idx_payments_booking ON payments(booking_id);`);
 
     await sequelize.query(`
       CREATE TABLE refund_exchange_requests (
@@ -346,12 +340,10 @@ module.exports = {
         CONSTRAINT fk_refund_req_booking FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE RESTRICT,
         CONSTRAINT fk_refund_req_approver FOREIGN KEY (approved_by) REFERENCES users(id) ON DELETE RESTRICT,
         CONSTRAINT chk_refund_req_type CHECK (request_type IN ('REFUND', 'EXCHANGE')),
-        CONSTRAINT chk_refund_req_status CHECK (status IN ('PENDING', 'APPROVED_REFUNDING', 'COMPLETED', 'REJECTED'))
+        CONSTRAINT chk_refund_req_status CHECK (status IN ('PENDING', 'APPROVED_REFUNDING', 'COMPLETED', 'REJECTED')),
+        INDEX idx_refund_req_status (status, created_at)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_refund_req_status ON refund_exchange_requests(status, created_at);`,
-    );
 
     // 7. AUDIT LOGS (APPEND-ONLY)
     await sequelize.query(`
@@ -365,12 +357,10 @@ module.exports = {
         new_values   JSON NULL,
         ip_address   VARCHAR(45) NULL,
         created_at   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-        CONSTRAINT fk_audit_logs_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT
+        CONSTRAINT fk_audit_logs_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT,
+        INDEX idx_audit_entity (entity_name, entity_id, created_at DESC)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
-    await sequelize.query(
-      `CREATE INDEX idx_audit_entity ON audit_logs(entity_name, entity_id, created_at DESC);`,
-    );
   },
 
   async down(queryInterface) {
