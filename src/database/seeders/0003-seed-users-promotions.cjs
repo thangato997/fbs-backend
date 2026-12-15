@@ -5,6 +5,10 @@ const bcrypt = require('bcryptjs');
 /** @type {import('sequelize-cli').Migration} */
 module.exports = {
   async up(queryInterface) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Refusing to run development seeders in production');
+    }
+
     const { sequelize } = queryInterface;
 
     const passwordHash = await bcrypt.hash('SanVe@2026', 10);
@@ -52,19 +56,19 @@ module.exports = {
       await sequelize.query(
         `
         INSERT INTO users (email, phone, password_hash, full_name, role, status, loyalty_points)
-        VALUES (:email, :phone, :password_hash, :full_name, :role, :status, :loyalty_points)
+        VALUES (:email, :phone, :password_hash, :full_name, :role, :status, :loyalty_points) AS incoming
         ON DUPLICATE KEY UPDATE
-          full_name = VALUES(full_name),
-          role = VALUES(role),
-          status = VALUES(status);
+          full_name = incoming.full_name,
+          role = incoming.role,
+          status = incoming.status;
         `,
         { replacements: user },
       );
     }
 
     const now = new Date();
-    const startDate = new Date(now.getTime() - 24 * 60 * 60 * 1000); // Hôm qua
-    const endDate = new Date(now.getTime() + 180 * 24 * 60 * 60 * 1000); // +180 ngày
+    const startDate = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const endDate = new Date(now.getTime() + 180 * 24 * 60 * 60 * 1000);
 
     const promotions = [
       {
@@ -103,16 +107,16 @@ module.exports = {
         VALUES (
           :code, :discount_type, :discount_value, :min_order_value, :max_discount,
           :usage_limit, :used_count, :start_date, :end_date, :is_active
-        )
+        ) AS incoming
         ON DUPLICATE KEY UPDATE
-          discount_type = VALUES(discount_type),
-          discount_value = VALUES(discount_value),
-          min_order_value = VALUES(min_order_value),
-          max_discount = VALUES(max_discount),
-          usage_limit = VALUES(usage_limit),
-          start_date = VALUES(start_date),
-          end_date = VALUES(end_date),
-          is_active = VALUES(is_active);
+          discount_type = incoming.discount_type,
+          discount_value = incoming.discount_value,
+          min_order_value = incoming.min_order_value,
+          max_discount = incoming.max_discount,
+          usage_limit = incoming.usage_limit,
+          start_date = incoming.start_date,
+          end_date = incoming.end_date,
+          is_active = incoming.is_active;
         `,
         { replacements: promo },
       );
