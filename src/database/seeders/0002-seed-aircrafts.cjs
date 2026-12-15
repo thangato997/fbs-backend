@@ -3,6 +3,10 @@
 /** @type {import('sequelize-cli').Migration} */
 module.exports = {
   async up(queryInterface) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Refusing to run development seeders in production');
+    }
+
     const { sequelize } = queryInterface;
 
     const [airlines] = await sequelize.query(`SELECT id, code_iata FROM airlines WHERE code_iata IN ('VN', 'VJ', 'QH');`);
@@ -16,6 +20,7 @@ module.exports = {
       {
         airline_id: airlineMap.VN,
         model_name: 'Airbus A321',
+        // BUSINESS: 4 rows * 4 cols = 16; ECONOMY: 28 rows * 6 cols = 168 => Total = 184
         seat_capacity: 184,
         seat_map_config: JSON.stringify({
           aircraftType: 'A321',
@@ -41,32 +46,40 @@ module.exports = {
       {
         airline_id: airlineMap.VJ,
         model_name: 'Airbus A320',
-        seat_capacity: 180,
+        // BUSINESS (SkyBoss): 2 rows * 4 cols = 8; ECONOMY: 29 rows * 6 cols = 174 => Total = 182
+        seat_capacity: 182,
         seat_map_config: JSON.stringify({
           aircraftType: 'A320',
           cabins: [
             {
+              cabinClass: 'BUSINESS',
+              rows: [1, 2],
+              columns: ['A', 'C', 'D', 'F'],
+              aislesAfter: ['C'],
+            },
+            {
               cabinClass: 'ECONOMY',
-              rows: [1, 30],
+              rows: [10, 38],
               columns: ['A', 'B', 'C', 'D', 'E', 'F'],
               aislesAfter: ['C'],
             },
           ],
-          exitRows: [12, 13],
-          extraLegroomRows: [1, 12, 13],
-          frontRows: [2, 3, 4, 5],
+          exitRows: [15, 25],
+          extraLegroomRows: [10, 15, 25],
+          frontRows: [11, 12, 13],
         }),
       },
       {
         airline_id: airlineMap.QH,
         model_name: 'Boeing 787-9 Dreamliner',
+        // BUSINESS: 6 rows * 4 cols = 24; ECONOMY: 30 rows * 9 cols = 270 => Total = 294
         seat_capacity: 294,
         seat_map_config: JSON.stringify({
           aircraftType: 'B787',
           cabins: [
             {
               cabinClass: 'BUSINESS',
-              rows: [1, 7],
+              rows: [1, 6],
               columns: ['A', 'D', 'G', 'K'],
               aislesAfter: ['A', 'G'],
             },
