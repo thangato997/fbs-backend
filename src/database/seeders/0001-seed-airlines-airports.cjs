@@ -3,6 +3,10 @@
 /** @type {import('sequelize-cli').Migration} */
 module.exports = {
   async up(queryInterface) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Refusing to run development seeders in production');
+    }
+
     const { sequelize } = queryInterface;
 
     const airlines = [
@@ -30,11 +34,11 @@ module.exports = {
       await sequelize.query(
         `
         INSERT INTO airlines (code_iata, name, logo_url, is_active)
-        VALUES (:code_iata, :name, :logo_url, :is_active)
+        VALUES (:code_iata, :name, :logo_url, :is_active) AS incoming
         ON DUPLICATE KEY UPDATE
-          name = VALUES(name),
-          logo_url = VALUES(logo_url),
-          is_active = VALUES(is_active);
+          name = incoming.name,
+          logo_url = incoming.logo_url,
+          is_active = incoming.is_active;
         `,
         { replacements: airline },
       );
@@ -61,12 +65,12 @@ module.exports = {
       await sequelize.query(
         `
         INSERT INTO airports (code_iata, city_name, airport_name, country_code, timezone)
-        VALUES (:code_iata, :city_name, :airport_name, :country_code, :timezone)
+        VALUES (:code_iata, :city_name, :airport_name, :country_code, :timezone) AS incoming
         ON DUPLICATE KEY UPDATE
-          city_name = VALUES(city_name),
-          airport_name = VALUES(airport_name),
-          country_code = VALUES(country_code),
-          timezone = VALUES(timezone);
+          city_name = incoming.city_name,
+          airport_name = incoming.airport_name,
+          country_code = incoming.country_code,
+          timezone = incoming.timezone;
         `,
         { replacements: airport },
       );
