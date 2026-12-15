@@ -7,7 +7,7 @@
   "engines": {
     "node": ">=26.0.0"
   },
-  "scripts": {
+ "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
@@ -18,7 +18,9 @@
     "test:coverage": "vitest run --coverage",
     "db:migrate": "sequelize-cli db:migrate --options-path .sequelizerc.cjs",
     "db:migrate:undo": "sequelize-cli db:migrate:undo --options-path .sequelizerc.cjs",
-    "db:migrate:status": "sequelize-cli db:migrate:status --options-path .sequelizerc.cjs"
+    "db:migrate:status": "sequelize-cli db:migrate:status --options-path .sequelizerc.cjs",
+    "db:seed": "sequelize-cli db:seed:all --options-path .sequelizerc.cjs",
+    "db:seed:undo": "sequelize-cli db:seed:undo:all --options-path .sequelizerc.cjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",
