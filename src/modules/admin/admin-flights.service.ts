@@ -1,6 +1,6 @@
 import { Decimal } from 'decimal.js';
 import { Op, Transaction, type WhereOptions } from 'sequelize';
-import { toSafeId, toVndNumber } from '../../database/dto.js';
+import { toSafeId } from '../../database/dto.js';
 import {
   Aircraft,
   Airline,
