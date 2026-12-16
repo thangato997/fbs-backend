@@ -1,6 +1,14 @@
 import { type NextFunction, type Request, type Response, Router } from 'express';
 import { UserRole } from '../../database/models/User.model.js';
 import { requireRoles } from '../../middlewares/auth.js';
+import { asyncHandler } from '../common/apiResponse.js';
+import {
+  createAdminFlightScheduleController,
+  listAdminAircraftsController,
+  listAdminAirlinesController,
+  listAdminFlightsController,
+  updateAdminFlightStatusController,
+} from './admin-flights.controller.js';
 
 export const adminRouter = Router();
 
@@ -41,3 +49,10 @@ adminRouter.use('/vouchers', catalogRbac);
 adminRouter.use('/reports', superAdminOnly);
 adminRouter.use('/users', superAdminOnly);
 adminRouter.use('/settings', superAdminOnly);
+
+// BE-24: Admin Flight Schedule & Catalog Routes (ADM-07)
+adminRouter.get('/airlines', asyncHandler(listAdminAirlinesController));
+adminRouter.get('/aircrafts', asyncHandler(listAdminAircraftsController));
+adminRouter.get('/flights', asyncHandler(listAdminFlightsController));
+adminRouter.post('/flights', asyncHandler(createAdminFlightScheduleController));
+adminRouter.patch('/flights/:id/status', asyncHandler(updateAdminFlightStatusController));
