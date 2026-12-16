@@ -19,17 +19,16 @@ import { jwtService } from '../src/modules/auth/jwt.service.js';
 
 describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
   const app = createApp();
-  const opsToken = jwtService.signAccessToken({
-    sub: 201,
+const opsToken = jwtService.signAccessToken({
+    id: 201,
     email: 'ops@sanve.vn',
     role: UserRole.OPS_ADMIN,
   });
   const csToken = jwtService.signAccessToken({
-    sub: 202,
+    id: 202,
     email: 'cs@sanve.vn',
     role: UserRole.CS_STAFF,
   });
-
   beforeEach(() => {
     vi.restoreAllMocks();
   });
