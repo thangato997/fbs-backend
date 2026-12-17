@@ -10,6 +10,8 @@ import {
   bookingRepository,
   DocumentType,
   Flight,
+  MEMBER_CANCELLED_BOOKING_STATUSES,
+  MEMBER_COMPLETED_BOOKING_STATUSES,
   PassengerType,
   type PassengerGender,
   type SavedPassenger,
@@ -94,18 +96,6 @@ export interface MemberBookingsData {
   };
 }
 
-const COMPLETED_BOOKING_STATUSES: BookingStatus[] = [
-  BookingStatus.TICKETED,
-  BookingStatus.EXCHANGED,
-];
-
-const CANCELLED_BOOKING_STATUSES: BookingStatus[] = [
-  BookingStatus.CANCELLED,
-  BookingStatus.EXPIRED,
-  BookingStatus.REFUNDED,
-  BookingStatus.LATE_PAYMENT,
-];
-
 const NON_MANAGEABLE_BOOKING_STATUSES: BookingStatus[] = [
   BookingStatus.DRAFT,
   BookingStatus.CANCELLED,
@@ -171,6 +161,8 @@ function toDateOnly(value: string | Date | null | undefined): string | null {
 }
 
 export function derivePassengerType(dob: string, referenceDate = new Date()): PassengerType {
+  // BR-01's "INF >= 14 days" floor is validated at booking time against each departure date;
+  // a saved passenger has no travel date yet.
   const birthDate = toDateOnly(dob);
   if (!birthDate) {
     return PassengerType.ADT;
@@ -258,7 +250,24 @@ export function toSavedPassengerItem(
   };
 }
 
-function toMemberProfileData(user: User): MemberProfileData {
+interface MemberEntitlementCounts {
+  activePriceAlertsCount: number;
+  availableVouchersCount: number;
+}
+
+function getMemberEntitlementCounts(_userId: number): MemberEntitlementCounts {
+  // TODO(BE-19 follow-up): replace these placeholders with member-scoped price-alert and
+  // voucher-entitlement queries once the schema includes those tables.
+  return {
+    activePriceAlertsCount: 0,
+    availableVouchersCount: 0,
+  };
+}
+
+function toMemberProfileData(
+  user: User,
+  entitlements: MemberEntitlementCounts,
+): MemberProfileData {
   const loyaltyPoints = Number(user.loyaltyPoints ?? 0);
   return {
     id: toSafeId(user.id),
@@ -269,9 +278,8 @@ function toMemberProfileData(user: User): MemberProfileData {
     status: user.status,
     loyaltyTier: resolveLoyaltyTier(loyaltyPoints),
     loyaltyPoints,
-    // The schema has no member-scoped price-alert or voucher entitlement tables yet.
-    activePriceAlertsCount: 0,
-    availableVouchersCount: 0,
+    activePriceAlertsCount: entitlements.activePriceAlertsCount,
+    availableVouchersCount: entitlements.availableVouchersCount,
     createdAt: new Date(user.createdAt).toISOString(),
   };
 }
@@ -289,23 +297,23 @@ export function buildMemberBookingWhere(
 ): WhereOptions {
   // CANCELLED also groups expired/refunded/late-payment holds since the contract exposes 3 tabs.
   if (tab === 'CANCELLED') {
-    return { userId, status: { [Op.in]: CANCELLED_BOOKING_STATUSES } };
+    return { userId, status: { [Op.in]: MEMBER_CANCELLED_BOOKING_STATUSES } };
   }
   if (tab === 'COMPLETED') {
     // Only issued tickets whose final segment has departed count as completed.
     return {
       userId,
-      status: { [Op.in]: COMPLETED_BOOKING_STATUSES },
+      status: { [Op.in]: MEMBER_COMPLETED_BOOKING_STATUSES },
       [Op.and]: [where(lastDepartureExpression(), { [Op.lte]: now })],
     };
   }
   return {
     userId,
-    status: { [Op.notIn]: CANCELLED_BOOKING_STATUSES },
+    status: { [Op.notIn]: MEMBER_CANCELLED_BOOKING_STATUSES },
     [Op.and]: [
       {
         [Op.or]: [
-          { status: { [Op.notIn]: COMPLETED_BOOKING_STATUSES } },
+          { status: { [Op.notIn]: MEMBER_COMPLETED_BOOKING_STATUSES } },
           where(lastDepartureExpression(), { [Op.gt]: now }),
           where(lastDepartureExpression(), { [Op.is]: null }),
         ],
@@ -468,7 +476,7 @@ export class MemberService {
     if (!user) {
       throw memberNotFound();
     }
-    return toMemberProfileData(user);
+    return toMemberProfileData(user, getMemberEntitlementCounts(userId));
   }
 
   async updateProfile(
@@ -504,7 +512,7 @@ export class MemberService {
     if (!updated) {
       throw memberNotFound();
     }
-    return toMemberProfileData(updated);
+    return toMemberProfileData(updated, getMemberEntitlementCounts(userId));
   }
 
   async listSavedPassengers(userId: number): Promise<SavedPassengerItem[]> {
@@ -557,16 +565,8 @@ export class MemberService {
     language: MemberLanguage = 'vi',
   ): Promise<MemberBookingsData> {
     const now = new Date();
-    const [upcomingCount, completedCount, cancelledCount] = await Promise.all([
-      bookingRepository.count({ where: buildMemberBookingWhere(userId, 'UPCOMING', now) }),
-      bookingRepository.count({ where: buildMemberBookingWhere(userId, 'COMPLETED', now) }),
-      bookingRepository.count({ where: buildMemberBookingWhere(userId, 'CANCELLED', now) }),
-    ]);
-    const tabCounts: Record<BookingTab, number> = {
-      UPCOMING: Number(upcomingCount),
-      COMPLETED: Number(completedCount),
-      CANCELLED: Number(cancelledCount),
-    };
+    const tabCounts: Record<BookingTab, number> =
+      await bookingRepository.countMemberBookingTabs(userId, now);
 
     const safeOffset = Math.min(query.page * query.size, Number.MAX_SAFE_INTEGER);
     const bookings = await bookingRepository.findAll({

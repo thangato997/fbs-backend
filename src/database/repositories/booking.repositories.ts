@@ -10,6 +10,24 @@ import {
 } from '../models/index.js';
 import { BaseRepository, type QueryOptions } from './BaseRepository.js';
 
+export const MEMBER_COMPLETED_BOOKING_STATUSES: BookingStatus[] = [
+  BookingStatus.TICKETED,
+  BookingStatus.EXCHANGED,
+];
+
+export const MEMBER_CANCELLED_BOOKING_STATUSES: BookingStatus[] = [
+  BookingStatus.CANCELLED,
+  BookingStatus.EXPIRED,
+  BookingStatus.REFUNDED,
+  BookingStatus.LATE_PAYMENT,
+];
+
+export interface MemberBookingTabCounts {
+  UPCOMING: number;
+  COMPLETED: number;
+  CANCELLED: number;
+}
+
 export class PromotionRepository extends BaseRepository<Promotion> {
   constructor() {
     super(Promotion);
@@ -114,6 +132,60 @@ export class BookingRepository extends BaseRepository<Booking> {
       lock: transaction.LOCK.UPDATE,
       skipLocked: true,
     });
+  }
+
+  async countMemberBookingTabs(userId: number, now: Date): Promise<MemberBookingTabCounts> {
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('Booking model is not bound to a Sequelize instance');
+    }
+
+    const rows = await sequelize.query<{
+      upcoming: number | string | null;
+      completed: number | string | null;
+      cancelled: number | string | null;
+    }>(
+      `SELECT
+         COALESCE(SUM(CASE
+           WHEN b.status NOT IN (:cancelledStatuses)
+             AND NOT (
+               b.status IN (:completedStatuses)
+               AND ld.last_departure IS NOT NULL
+               AND ld.last_departure <= :now
+             )
+           THEN 1 ELSE 0 END), 0) AS upcoming,
+         COALESCE(SUM(CASE
+           WHEN b.status IN (:completedStatuses)
+             AND ld.last_departure IS NOT NULL
+             AND ld.last_departure <= :now
+           THEN 1 ELSE 0 END), 0) AS completed,
+         COALESCE(SUM(CASE
+           WHEN b.status IN (:cancelledStatuses)
+           THEN 1 ELSE 0 END), 0) AS cancelled
+       FROM bookings AS b
+       LEFT JOIN (
+         SELECT bs.booking_id, MAX(f.departure_time) AS last_departure
+         FROM booking_segments AS bs
+         INNER JOIN flights AS f ON f.id = bs.flight_id
+         GROUP BY bs.booking_id
+       ) AS ld ON ld.booking_id = b.id
+       WHERE b.user_id = :userId`,
+      {
+        replacements: {
+          userId,
+          now,
+          completedStatuses: [...MEMBER_COMPLETED_BOOKING_STATUSES],
+          cancelledStatuses: [...MEMBER_CANCELLED_BOOKING_STATUSES],
+        },
+        type: QueryTypes.SELECT,
+      },
+    );
+    const row = rows[0];
+    return {
+      UPCOMING: Number(row?.upcoming ?? 0),
+      COMPLETED: Number(row?.completed ?? 0),
+      CANCELLED: Number(row?.cancelled ?? 0),
+    };
   }
 }
 

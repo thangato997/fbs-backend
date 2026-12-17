@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { DocumentType, PassengerGender } from '../../database/index.js';
+import { normalizeVietnamesePhone } from '../common/phone.js';
 
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -11,7 +12,8 @@ function isValidIsoDate(value: string): boolean {
   const year = Number(yearPart);
   const month = Number(monthPart);
   const day = Number(dayPart);
-  const parsed = new Date(Date.UTC(year, month - 1, day));
+  const parsed = new Date(0);
+  parsed.setUTCFullYear(year, month - 1, day);
   return (
     parsed.getUTCFullYear() === year &&
     parsed.getUTCMonth() === month - 1 &&
@@ -43,7 +45,7 @@ const nullablePhoneSchema = z
       .string()
       .trim()
       .max(20, 'Phone must be at most 20 characters')
-      .transform((value) => (value.length === 0 ? null : value)),
+      .transform((value) => (value.length === 0 ? null : normalizeVietnamesePhone(value))),
     z.null(),
   ])
   .optional();

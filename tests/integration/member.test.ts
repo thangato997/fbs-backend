@@ -175,7 +175,11 @@ describe('Member profile, saved passengers and booking history (BE-19)', () => {
       return 1;
     });
 
-    vi.spyOn(bookingRepository, 'count').mockResolvedValue(0);
+    vi.spyOn(bookingRepository, 'countMemberBookingTabs').mockResolvedValue({
+      UPCOMING: 0,
+      COMPLETED: 0,
+      CANCELLED: 0,
+    });
     vi.spyOn(bookingRepository, 'findAll').mockResolvedValue([]);
   });
 
@@ -317,6 +321,19 @@ describe('Member profile, saved passengers and booking history (BE-19)', () => {
       expect(second.status).toBe(200);
       expect(second.body.data.phone).toBe('0911222333');
       expect(users[0]?.phone).toBe('0911222333');
+    });
+
+    it('normalizes a +84 phone number to the local 0-prefixed format on update', async () => {
+      const user = seedUser();
+
+      const res = await request(app)
+        .put('/api/v1/member/profile')
+        .set('Authorization', `Bearer ${bearerToken(user)}`)
+        .send({ fullName: 'Nguyễn Văn An', phone: '+84911223344' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.phone).toBe('0911223344');
+      expect(users[0]?.phone).toBe('0911223344');
     });
 
     it('rejects invalid profile payloads with 400 VALIDATION_FAILED without changing the member', async () => {
@@ -568,10 +585,7 @@ describe('Member profile, saved passengers and booking history (BE-19)', () => {
         CANCELLED: 0,
       },
     ): void {
-      vi.mocked(bookingRepository.count)
-        .mockResolvedValueOnce(counts.UPCOMING)
-        .mockResolvedValueOnce(counts.COMPLETED)
-        .mockResolvedValueOnce(counts.CANCELLED);
+      vi.mocked(bookingRepository.countMemberBookingTabs).mockResolvedValueOnce(counts);
       vi.mocked(bookingRepository.findAll).mockResolvedValueOnce(bookings as unknown as Booking[]);
     }
 
