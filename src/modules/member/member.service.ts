@@ -517,6 +517,10 @@ export class MemberService {
     userId: number,
     input: SavePassengerInput,
   ): Promise<SavedPassengerItem> {
+    const user = await userRepository.findById(userId);
+    if (!user) {
+      throw memberNotFound();
+    }
     const created = await savedPassengerRepository.create({
       userId,
       title: input.title,

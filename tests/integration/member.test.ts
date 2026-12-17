@@ -476,6 +476,23 @@ describe('Member profile, saved passengers and booking history (BE-19)', () => {
       expect(savedPassengers).toHaveLength(0);
     });
 
+    it('rejects a valid token for a deleted member with 401 instead of creating a passenger', async () => {
+      const deletedMemberToken = bearerToken({
+        id: 99999,
+        email: 'deleted.member@sanve.vn',
+        role: UserRole.MEMBER,
+      });
+
+      const res = await request(app)
+        .post('/api/v1/member/saved-passengers')
+        .set('Authorization', `Bearer ${deletedMemberToken}`)
+        .send(validPassengerBody());
+
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+      expect(savedPassengers).toHaveLength(0);
+    });
+
     it('lists only the authenticated member saved passengers and never decrypts another member data', async () => {
       const userA = seedUser({ email: 'a@sanve.vn', phone: '0909888684' });
       const userB = seedUser({ email: 'b@sanve.vn', phone: '0909888685' });
