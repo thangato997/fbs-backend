@@ -1,4 +1,4 @@
-import { literal, Op, UniqueConstraintError, where, type Includeable, type WhereOptions } from 'sequelize';
+import { UniqueConstraintError, type Includeable } from 'sequelize';
 import { i18next } from '../../config/i18n.js';
 import {
   Airline,
@@ -10,8 +10,6 @@ import {
   bookingRepository,
   DocumentType,
   Flight,
-  MEMBER_CANCELLED_BOOKING_STATUSES,
-  MEMBER_COMPLETED_BOOKING_STATUSES,
   PassengerType,
   type PassengerGender,
   type SavedPassenger,
@@ -284,44 +282,6 @@ function toMemberProfileData(
   };
 }
 
-function lastDepartureExpression() {
-  return literal(
-    '(SELECT MAX(f.departure_time) FROM booking_segments bs INNER JOIN flights f ON f.id = bs.flight_id WHERE bs.booking_id = Booking.id)',
-  );
-}
-
-export function buildMemberBookingWhere(
-  userId: number,
-  tab: BookingTab,
-  now: Date,
-): WhereOptions {
-  // CANCELLED also groups expired/refunded/late-payment holds since the contract exposes 3 tabs.
-  if (tab === 'CANCELLED') {
-    return { userId, status: { [Op.in]: MEMBER_CANCELLED_BOOKING_STATUSES } };
-  }
-  if (tab === 'COMPLETED') {
-    // Only issued tickets whose final segment has departed count as completed.
-    return {
-      userId,
-      status: { [Op.in]: MEMBER_COMPLETED_BOOKING_STATUSES },
-      [Op.and]: [where(lastDepartureExpression(), { [Op.lte]: now })],
-    };
-  }
-  return {
-    userId,
-    status: { [Op.notIn]: MEMBER_CANCELLED_BOOKING_STATUSES },
-    [Op.and]: [
-      {
-        [Op.or]: [
-          { status: { [Op.notIn]: MEMBER_COMPLETED_BOOKING_STATUSES } },
-          where(lastDepartureExpression(), { [Op.gt]: now }),
-          where(lastDepartureExpression(), { [Op.is]: null }),
-        ],
-      },
-    ],
-  };
-}
-
 function normalizeTimeZone(timeZone: string | undefined): string {
   if (!timeZone) {
     return 'UTC';
@@ -570,7 +530,7 @@ export class MemberService {
 
     const safeOffset = Math.min(query.page * query.size, Number.MAX_SAFE_INTEGER);
     const bookings = await bookingRepository.findAll({
-      where: buildMemberBookingWhere(userId, query.tab, now),
+      where: bookingRepository.buildMemberBookingTabWhere(userId, query.tab, now),
       include: memberBookingIncludes,
       order: [
         ['createdAt', 'DESC'],
