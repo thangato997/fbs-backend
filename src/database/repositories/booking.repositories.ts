@@ -1,4 +1,4 @@
-import { Op, QueryTypes, type Transaction } from 'sequelize';
+import { literal, Op, QueryTypes, where, type Transaction, type WhereOptions } from 'sequelize';
 import {
   Booking,
   BookingAncillary,
@@ -9,6 +9,53 @@ import {
   Ticket,
 } from '../models/index.js';
 import { BaseRepository, type QueryOptions } from './BaseRepository.js';
+
+const MEMBER_COMPLETED_BOOKING_STATUSES: BookingStatus[] = [
+  BookingStatus.TICKETED,
+  BookingStatus.EXCHANGED,
+];
+
+const MEMBER_CANCELLED_BOOKING_STATUSES: BookingStatus[] = [
+  BookingStatus.CANCELLED,
+  BookingStatus.EXPIRED,
+  BookingStatus.REFUNDED,
+  BookingStatus.LATE_PAYMENT,
+];
+
+export type MemberBookingTab = 'UPCOMING' | 'COMPLETED' | 'CANCELLED';
+
+export interface MemberBookingTabCounts {
+  UPCOMING: number;
+  COMPLETED: number;
+  CANCELLED: number;
+}
+
+function sqlStatusList(statuses: BookingStatus[]): string {
+  return statuses.map((status) => `'${status.replace(/'/g, "''")}'`).join(', ');
+}
+
+function toSqlUtcDateTime(date: Date): string {
+  return `'${date.toISOString().slice(0, 23).replace('T', ' ')}'`;
+}
+
+// Single source of truth for tab classification shared by the count and page queries.
+// CANCELLED also groups expired/refunded/late-payment holds; COMPLETED requires a departed final segment.
+function memberBookingTabSql(bookingAlias: string, nowSql: string): string {
+  const completed = sqlStatusList(MEMBER_COMPLETED_BOOKING_STATUSES);
+  const cancelled = sqlStatusList(MEMBER_CANCELLED_BOOKING_STATUSES);
+  return `CASE
+    WHEN ${bookingAlias}.status IN (${cancelled}) THEN 'CANCELLED'
+    WHEN ${bookingAlias}.status IN (${completed})
+      AND (
+        SELECT MAX(f.departure_time)
+        FROM booking_segments AS bs
+        INNER JOIN flights AS f ON f.id = bs.flight_id
+        WHERE bs.booking_id = ${bookingAlias}.id
+      ) <= ${nowSql}
+    THEN 'COMPLETED'
+    ELSE 'UPCOMING'
+  END`;
+}
 
 export class PromotionRepository extends BaseRepository<Promotion> {
   constructor() {
@@ -114,6 +161,50 @@ export class BookingRepository extends BaseRepository<Booking> {
       lock: transaction.LOCK.UPDATE,
       skipLocked: true,
     });
+  }
+
+  async countMemberBookingTabs(userId: number, now: Date): Promise<MemberBookingTabCounts> {
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('Booking model is not bound to a Sequelize instance');
+    }
+
+    const rows = await sequelize.query<{ tab: MemberBookingTab; total: number | string }>(
+      `SELECT classified.tab AS tab, COUNT(*) AS total
+       FROM (
+         SELECT ${memberBookingTabSql('b', ':now')} AS tab
+         FROM bookings AS b
+         WHERE b.user_id = :userId
+       ) AS classified
+       GROUP BY classified.tab`,
+      {
+        replacements: {
+          userId,
+          now,
+        },
+        type: QueryTypes.SELECT,
+      },
+    );
+    const counts: MemberBookingTabCounts = {
+      UPCOMING: 0,
+      COMPLETED: 0,
+      CANCELLED: 0,
+    };
+    for (const row of rows) {
+      counts[row.tab] = Number(row.total);
+    }
+    return counts;
+  }
+
+  buildMemberBookingTabWhere(
+    userId: number,
+    tab: MemberBookingTab,
+    now: Date,
+  ): WhereOptions {
+    return {
+      userId,
+      [Op.and]: [where(literal(memberBookingTabSql('Booking', toSqlUtcDateTime(now))), tab)],
+    };
   }
 }
 
