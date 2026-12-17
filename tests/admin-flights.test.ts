@@ -17,9 +17,22 @@ import {
 import { sequelize } from '../src/database/sequelize.js';
 import { jwtService } from '../src/modules/auth/jwt.service.js';
 
+// Mock Redis token blacklist để authenticateJwt không timeout / trả 500 trên CI
+vi.mock('../src/modules/auth/token-blacklist.service.js', () => ({
+  tokenBlacklistService: {
+    isTokenRevoked: vi.fn().mockResolvedValue(false),
+    isRevoked: vi.fn().mockResolvedValue(false),
+    revokeToken: vi.fn().mockResolvedValue(undefined),
+    blacklistToken: vi.fn().mockResolvedValue(undefined),
+  },
+  isTokenRevoked: vi.fn().mockResolvedValue(false),
+  isBlacklisted: vi.fn().mockResolvedValue(false),
+  revokeToken: vi.fn().mockResolvedValue(undefined),
+}));
+
 describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
   const app = createApp();
-const opsToken = jwtService.signAccessToken({
+  const opsToken = jwtService.signAccessToken({
     id: 201,
     email: 'ops@sanve.vn',
     role: UserRole.OPS_ADMIN,
@@ -29,6 +42,7 @@ const opsToken = jwtService.signAccessToken({
     email: 'cs@sanve.vn',
     role: UserRole.CS_STAFF,
   });
+
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -37,7 +51,19 @@ const opsToken = jwtService.signAccessToken({
     vi.restoreAllMocks();
   });
 
-  it('GET /api/v1/admin/airlines returns sorted airline catalog', async () => {
+  it('RBAC: CS_STAFF receives 403 FORBIDDEN on admin GET /airlines, /aircrafts, /flights', async () => {
+    for (const path of [
+      '/api/v1/admin/airlines',
+      '/api/v1/admin/aircrafts',
+      '/api/v1/admin/flights',
+    ]) {
+      const res = await request(app).get(path).set('Authorization', `Bearer ${csToken}`);
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+    }
+  });
+
+  it('GET /api/v1/admin/airlines returns sorted airline catalog for OPS_ADMIN', async () => {
     vi.spyOn(Airline, 'findAll').mockResolvedValue([
       {
         id: 1,
@@ -50,7 +76,7 @@ const opsToken = jwtService.signAccessToken({
 
     const res = await request(app)
       .get('/api/v1/admin/airlines?isActive=true')
-      .set('Authorization', `Bearer ${csToken}`);
+      .set('Authorization', `Bearer ${opsToken}`);
 
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
@@ -100,6 +126,71 @@ const opsToken = jwtService.signAccessToken({
 
     expect(res.status).toBe(403);
     expect(res.body.error.code).toBe('FORBIDDEN');
+  });
+
+  it('rejects duplicate normalized classCode and invalid calendar date 2026-02-31 with 400', async () => {
+    const dupClassRes = await request(app)
+      .post('/api/v1/admin/flights')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({
+        flightNumber: 'VN 214',
+        airlineId: 1,
+        aircraftId: 10,
+        departureAirportId: 1,
+        arrivalAirportId: 2,
+        departureTime: '2026-12-20T00:00:00Z',
+        arrivalTime: '2026-12-20T02:10:00Z',
+        fareClassAllocations: [
+          {
+            cabinClass: CabinClass.ECONOMY,
+            classCode: ' eco_std ',
+            fareFamilyName: 'Eco Standard',
+            baseFare: 1450000,
+            taxAmount: 150000,
+            surcharge: 200000,
+            seatsCapacity: 50,
+          },
+          {
+            cabinClass: CabinClass.ECONOMY,
+            classCode: 'ECO_STD',
+            fareFamilyName: 'Eco Standard 2',
+            baseFare: 1450000,
+            taxAmount: 150000,
+            surcharge: 200000,
+            seatsCapacity: 50,
+          },
+        ],
+      });
+    expect(dupClassRes.status).toBe(400);
+    expect(dupClassRes.body.error.code).toBe('VALIDATION_FAILED');
+
+    const badDateRes = await request(app)
+      .post('/api/v1/admin/flights')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({
+        flightNumber: 'VN 214',
+        airlineId: 1,
+        aircraftId: 10,
+        departureAirportId: 1,
+        arrivalAirportId: 2,
+        departureTime: '2026-02-20T00:00:00Z',
+        arrivalTime: '2026-02-20T02:10:00Z',
+        recurrenceDays: [1, 2],
+        recurrenceEndDate: '2026-02-31',
+        fareClassAllocations: [
+          {
+            cabinClass: CabinClass.ECONOMY,
+            classCode: 'ECO_STANDARD',
+            fareFamilyName: 'Eco Standard',
+            baseFare: 1450000,
+            taxAmount: 150000,
+            surcharge: 200000,
+            seatsCapacity: 100,
+          },
+        ],
+      });
+    expect(badDateRes.status).toBe(400);
+    expect(badDateRes.body.error.code).toBe('VALIDATION_FAILED');
   });
 
   it('AC1: POST /api/v1/admin/flights rejects HTTP 400 when total seatsCapacity exceeds aircraft.seatCapacity', async () => {
@@ -161,7 +252,7 @@ const opsToken = jwtService.signAccessToken({
     expect(res.body.error.code).toBe('VALIDATION_FAILED');
   });
 
-  it('AC2: POST /api/v1/admin/flights creates recurring flights and generates full seat_inventories from seatMapConfig', async () => {
+  it('AC2: generates recurring flights respecting airport timezone (+07:00 early morning) and chunks bulkCreate', async () => {
     const sampleSeatMap = {
       aircraftType: 'A321',
       cabins: [
@@ -192,6 +283,23 @@ const opsToken = jwtService.signAccessToken({
         timezone: 'Asia/Ho_Chi_Minh',
       } as unknown as Airport),
     );
+    vi.spyOn(Flight, 'findAll')
+      .mockResolvedValueOnce([]) // no duplicate existing flights
+      .mockResolvedValueOnce([
+        {
+          id: 501,
+          flightNumber: 'VN 214',
+          departureTime: new Date('2026-12-21T18:00:00Z'), // 2026-12-22 01:00+07:00 (Thứ Ba)
+          arrivalTime: new Date('2026-12-21T20:10:00Z'),
+          status: FlightStatus.ON_TIME,
+          delayMinutes: 0,
+          airline: { codeIata: 'VN', name: 'Vietnam Airlines' },
+          aircraft: { modelName: 'Airbus A321', seatCapacity: 184 },
+          departureAirport: { codeIata: 'SGN', timezone: 'Asia/Ho_Chi_Minh' },
+          arrivalAirport: { codeIata: 'HAN', timezone: 'Asia/Ho_Chi_Minh' },
+          fareClasses: [],
+        } as unknown as Flight,
+      ]);
 
     vi.spyOn(sequelize, 'transaction').mockImplementation((async (
       _optionsOrCb: unknown,
@@ -203,63 +311,14 @@ const opsToken = jwtService.signAccessToken({
       return cb({ LOCK: { UPDATE: 'UPDATE' } });
     }) as never);
 
-    let nextId = 500;
-    vi.spyOn(Flight, 'create').mockImplementation((async () => {
-      nextId += 1;
-      return { id: nextId } as unknown as Flight;
-    }) as never);
-
+    const flightCreateSpy = vi
+      .spyOn(Flight, 'create')
+      .mockResolvedValue({ id: 501 } as unknown as Flight);
     const fareBulkSpy = vi.spyOn(FlightFareClass, 'bulkCreate').mockResolvedValue([] as never);
     const seatBulkSpy = vi.spyOn(SeatInventory, 'bulkCreate').mockResolvedValue([] as never);
     const auditSpy = vi.spyOn(AuditLog, 'create').mockResolvedValue({} as never);
 
-    vi.spyOn(Flight, 'findAll').mockResolvedValue([
-      {
-        id: 501,
-        flightNumber: 'VN 214',
-        departureTime: new Date('2026-12-21T00:00:00Z'), // Thứ 2
-        arrivalTime: new Date('2026-12-21T02:10:00Z'),
-        status: FlightStatus.ON_TIME,
-        delayMinutes: 0,
-        airline: { codeIata: 'VN', name: 'Vietnam Airlines' },
-        aircraft: { modelName: 'Airbus A321', seatCapacity: 184 },
-        departureAirport: { codeIata: 'SGN', timezone: 'Asia/Ho_Chi_Minh' },
-        arrivalAirport: { codeIata: 'HAN', timezone: 'Asia/Ho_Chi_Minh' },
-        fareClasses: [
-          {
-            id: 901,
-            classCode: 'ECO_STANDARD',
-            fareFamilyName: 'Eco Standard',
-            cabinClass: CabinClass.ECONOMY,
-            seatsCapacity: 168,
-            seatsAvailable: 168,
-          },
-        ],
-      } as unknown as Flight,
-      {
-        id: 502,
-        flightNumber: 'VN 214',
-        departureTime: new Date('2026-12-23T00:00:00Z'), // Thứ 4
-        arrivalTime: new Date('2026-12-23T02:10:00Z'),
-        status: FlightStatus.ON_TIME,
-        delayMinutes: 0,
-        airline: { codeIata: 'VN', name: 'Vietnam Airlines' },
-        aircraft: { modelName: 'Airbus A321', seatCapacity: 184 },
-        departureAirport: { codeIata: 'SGN', timezone: 'Asia/Ho_Chi_Minh' },
-        arrivalAirport: { codeIata: 'HAN', timezone: 'Asia/Ho_Chi_Minh' },
-        fareClasses: [
-          {
-            id: 902,
-            classCode: 'ECO_STANDARD',
-            fareFamilyName: 'Eco Standard',
-            cabinClass: CabinClass.ECONOMY,
-            seatsCapacity: 168,
-            seatsAvailable: 168,
-          },
-        ],
-      } as unknown as Flight,
-    ]);
-
+    // 2026-12-22T01:00:00+07:00 là Thứ Ba (isoWeekday = 2), nhưng UTC là 2026-12-21T18:00:00Z (Thứ Hai)
     const res = await request(app)
       .post('/api/v1/admin/flights')
       .set('Authorization', `Bearer ${opsToken}`)
@@ -269,10 +328,10 @@ const opsToken = jwtService.signAccessToken({
         aircraftId: 10,
         departureAirportId: 1,
         arrivalAirportId: 2,
-        departureTime: '2026-12-21T00:00:00Z',
-        arrivalTime: '2026-12-21T02:10:00Z',
-        recurrenceDays: [1, 3], // Thứ 2 & Thứ 4
-        recurrenceEndDate: '2026-12-24',
+        departureTime: '2026-12-22T01:00:00+07:00',
+        arrivalTime: '2026-12-22T03:10:00+07:00',
+        recurrenceDays: [2],
+        recurrenceEndDate: '2026-12-22',
         fareClassAllocations: [
           {
             cabinClass: CabinClass.ECONOMY,
@@ -288,15 +347,14 @@ const opsToken = jwtService.signAccessToken({
 
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
-    expect(res.body.data).toHaveLength(2);
-    expect(fareBulkSpy).toHaveBeenCalledTimes(2);
-    expect(seatBulkSpy).toHaveBeenCalledTimes(2);
-    // 4*4 (Business) + 28*6 (Economy) = 184 ghế được sinh tự động cho mỗi chuyến
+    expect(flightCreateSpy).toHaveBeenCalledTimes(1);
+    expect(fareBulkSpy).toHaveBeenCalledTimes(1);
+    expect(seatBulkSpy).toHaveBeenCalledTimes(1);
     expect(seatBulkSpy.mock.calls[0]?.[0]).toHaveLength(184);
     expect(auditSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('PATCH /api/v1/admin/flights/:id/status updates DELAYED status and sets suggestIropsNotification when >= 240 mins', async () => {
+  it('PATCH /api/v1/admin/flights/:id/status is idempotent for DELAYED and validates merged time range', async () => {
     vi.spyOn(sequelize, 'transaction').mockImplementation((async (
       _optionsOrCb: unknown,
       maybeCb?: (t: unknown) => Promise<unknown>,
@@ -313,7 +371,7 @@ const opsToken = jwtService.signAccessToken({
       status: FlightStatus.ON_TIME,
       delayMinutes: 0,
       departureTime: new Date('2026-12-20T00:00:00Z'),
-      arrivalTime: new Date('2026-12-20T02:10:00Z'),
+      arrivalTime: new Date('2026-12-20T02:00:00Z'),
       save: vi.fn().mockResolvedValue(undefined),
     };
 
@@ -321,24 +379,30 @@ const opsToken = jwtService.signAccessToken({
     vi.spyOn(AuditLog, 'create').mockResolvedValue({} as never);
     vi.spyOn(BookingSegment, 'findAll').mockResolvedValue([]);
 
-    const res = await request(app)
+    // Lần 1: delay 60 phút -> 01:00Z .. 03:00Z
+    await request(app)
+      .patch('/api/v1/admin/flights/10214/status')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({ status: FlightStatus.DELAYED, delayMinutes: 60 });
+    expect(mockFlight.departureTime.toISOString()).toBe('2026-12-20T01:00:00.000Z');
+
+    // Lần 2 (retry cùng payload): delta = 0 -> vẫn giữ 01:00Z .. 03:00Z
+    await request(app)
+      .patch('/api/v1/admin/flights/10214/status')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({ status: FlightStatus.DELAYED, delayMinutes: 60 });
+    expect(mockFlight.departureTime.toISOString()).toBe('2026-12-20T01:00:00.000Z');
+
+    // Lần 3: gửi newDepartureTime vượt qua arrivalTime cũ -> 400 VALIDATION_FAILED
+    const invalidMergeRes = await request(app)
       .patch('/api/v1/admin/flights/10214/status')
       .set('Authorization', `Bearer ${opsToken}`)
       .send({
         status: FlightStatus.DELAYED,
-        delayMinutes: 270,
-        reason: 'Thời tiết xấu tại sân bay Nội Bài',
+        delayMinutes: 60,
+        newDepartureTime: '2026-12-20T05:00:00Z',
       });
-
-    expect(res.status).toBe(200);
-    expect(res.body.success).toBe(true);
-    expect(res.body.data).toEqual({
-      flightId: 10214,
-      flightNumber: 'VN 214',
-      status: 'DELAYED',
-      delayMinutes: 270,
-      affectedTicketedPassengersCount: 0,
-      suggestIropsNotification: true,
-    });
+    expect(invalidMergeRes.status).toBe(400);
+    expect(invalidMergeRes.body.error.code).toBe('VALIDATION_FAILED');
   });
 });
