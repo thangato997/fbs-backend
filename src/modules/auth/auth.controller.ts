@@ -1,6 +1,12 @@
 import type { Request, Response } from 'express';
-import { sendSuccess } from '../common/apiResponse.js';
-import type { LoginInput, RefreshInput, RegisterInput, VerifyOtpInput } from './auth.schema.js';
+import { AppError, sendSuccess } from '../common/apiResponse.js';
+import type {
+  LoginInput,
+  LogoutInput,
+  RefreshInput,
+  RegisterInput,
+  VerifyOtpInput,
+} from './auth.schema.js';
 import { authService } from './auth.service.js';
 
 export class AuthController {
@@ -22,6 +28,20 @@ export class AuthController {
   async refresh(req: Request, res: Response): Promise<void> {
     const data = await authService.refresh(req.body as RefreshInput);
     sendSuccess(req, res, data, 200);
+  }
+
+  async logout(req: Request, res: Response): Promise<void> {
+    if (!req.user || !req.accessToken) {
+      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
+    }
+
+    await authService.logout(
+      req.user.id,
+      req.accessToken.token,
+      req.accessToken.expiresAt,
+      req.body as LogoutInput,
+    );
+    sendSuccess(req, res, { message: req.t('auth.logoutSuccess') }, 200);
   }
 }
 

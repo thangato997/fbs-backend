@@ -5,6 +5,9 @@
     "internalError": "Đã xảy ra lỗi hệ thống nội bộ. Vui lòng thử lại sau.",
     "invalidJson": "Dữ liệu JSON gửi lên không hợp lệ."
   },
+  "auth": {
+    "logoutSuccess": "Đăng xuất thành công."
+  },
   "errors": {
     "VALIDATION_FAILED": "Dữ liệu đầu vào không hợp lệ.",
     "PASSENGER_AGE_MISMATCH": "Độ tuổi hành khách không phù hợp với loại hành khách đã chọn.",

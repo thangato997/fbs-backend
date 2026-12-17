@@ -15,6 +15,7 @@ export interface AccessTokenPayload {
   email: string;
   role: UserRole;
   type: 'access';
+  jti?: string;
   iat?: number;
   exp?: number;
 }
@@ -40,6 +41,7 @@ export class JwtService {
       email: user.email,
       role: user.role,
       type: 'access',
+      jti: crypto.randomUUID(),
     };
 
     return jwt.sign(payload, env.JWT_ACCESS_SECRET, {
@@ -74,7 +76,10 @@ export class JwtService {
       !Number.isSafeInteger(sub) ||
       sub <= 0 ||
       typeof decoded.email !== 'string' ||
-      !isValidRole(decoded.role)
+      !isValidRole(decoded.role) ||
+      (decoded.jti !== undefined && typeof decoded.jti !== 'string') ||
+      typeof decoded.exp !== 'number' ||
+      !Number.isFinite(decoded.exp)
     ) {
       throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
     }
@@ -84,6 +89,7 @@ export class JwtService {
       email: decoded.email,
       role: decoded.role,
       type: 'access',
+      ...(typeof decoded.jti === 'string' ? { jti: decoded.jti } : {}),
       iat: decoded.iat,
       exp: decoded.exp,
     };
