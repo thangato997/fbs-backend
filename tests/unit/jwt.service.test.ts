@@ -45,6 +45,30 @@ describe('JwtService (BE-04)', () => {
     expect(payload.jti).toBeUndefined();
   });
 
+  it('rejects access tokens without an exp claim', () => {
+    const tokenWithoutExp = jwt.sign(
+      {
+        sub: 42,
+        email: 'member@fbs.local',
+        role: UserRole.MEMBER,
+        type: 'access',
+        jti: 'legacy-no-exp',
+      },
+      env.JWT_ACCESS_SECRET,
+      { algorithm: 'HS256' },
+    );
+
+    expect(() => jwtService.verifyAccessToken(tokenWithoutExp)).toThrowError(AppError);
+    try {
+      jwtService.verifyAccessToken(tokenWithoutExp);
+      expect.fail('Expected verifyAccessToken to throw');
+    } catch (error) {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).statusCode).toBe(401);
+      expect((error as AppError).code).toBe('UNAUTHORIZED');
+    }
+  });
+
   it('signs unique refresh tokens with 7-day expiry', () => {
     const first = jwtService.signRefreshToken(sampleUser);
     const second = jwtService.signRefreshToken(sampleUser);

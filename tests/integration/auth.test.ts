@@ -414,6 +414,43 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(followUpRes.status).toBe(401);
       expect(followUpRes.body.error.code).toBe('UNAUTHORIZED');
     });
+
+    it('revokes all refresh tokens for the user when marking an active token as used reports no change', async () => {
+      const user = await seedUser();
+
+      const firstLogin = await request(app).post('/api/v1/auth/login').send({
+        identifier: 'an.nguyen@email.com',
+        password: 'Password@123',
+      });
+      const secondLogin = await request(app).post('/api/v1/auth/login').send({
+        identifier: '0909888684',
+        password: 'Password@123',
+      });
+      const firstRefreshToken = firstLogin.body.data.refreshToken as string;
+      const secondRefreshToken = secondLogin.body.data.refreshToken as string;
+
+      vi.spyOn(authTokenRepository, 'updateWhere').mockResolvedValueOnce(0);
+
+      const res = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: firstRefreshToken });
+
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+
+      const activeRefreshTokens = tokens.filter(
+        (token) =>
+          token.userId === user.id &&
+          token.tokenType === AuthTokenType.REFRESH &&
+          token.revokedAt === null,
+      );
+      expect(activeRefreshTokens).toHaveLength(0);
+
+      const followUp = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: secondRefreshToken });
+      expect(followUp.status).toBe(401);
+    });
   });
 
   describe('Edge cases (phone normalization, status, lockout expiry & UniqueConstraintError)', () => {
@@ -1053,6 +1090,23 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
         .set('Authorization', `Bearer ${expiredToken}`);
       expect(expired.status).toBe(401);
       expect(expired.body.error.code).toBe('TOKEN_EXPIRED');
+
+      const missingExpToken = jwt.sign(
+        {
+          sub: 1,
+          email: 'an.nguyen@email.com',
+          role: UserRole.MEMBER,
+          type: 'access',
+          jti: 'missing-exp',
+        },
+        env.JWT_ACCESS_SECRET,
+        { algorithm: 'HS256' },
+      );
+      const missingExp = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${missingExpToken}`);
+      expect(missingExp.status).toBe(401);
+      expect(missingExp.body.error.code).toBe('UNAUTHORIZED');
 
       expect(redisStore.has(blacklistKey(session.accessToken))).toBe(false);
     });

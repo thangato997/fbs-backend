@@ -10,7 +10,7 @@ export class TokenBlacklistService {
 
   async blacklist(accessToken: string, expiresAtEpochSeconds?: number): Promise<void> {
     if (typeof expiresAtEpochSeconds !== 'number' || !Number.isFinite(expiresAtEpochSeconds)) {
-      return;
+      throw new Error('Access token expiry is required to blacklist the token.');
     }
 
     const ttlRemainingSeconds = expiresAtEpochSeconds - Date.now() / 1000;

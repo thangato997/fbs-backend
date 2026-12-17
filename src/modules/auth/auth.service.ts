@@ -527,6 +527,9 @@ export class AuthService {
         );
 
         if (updatedCount !== 1) {
+          await authTokenRepository.revokeAllForUser(payload.sub, AuthTokenType.REFRESH, {
+            transaction,
+          });
           return { status: 'REPLAY' };
         }
 

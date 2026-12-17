@@ -49,9 +49,20 @@ describe('TokenBlacklistService (BE-04-2)', () => {
 
     await service.blacklist(accessToken, nowEpochSeconds);
     await service.blacklist(accessToken, nowEpochSeconds - 1);
-    await service.blacklist(accessToken, undefined);
-    await service.blacklist(accessToken, Number.NaN);
 
+    expect(setSpy).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when expiry is missing or not finite instead of silently skipping blacklist', async () => {
+    const setSpy = vi.spyOn(redis, 'set').mockResolvedValue('OK');
+    const service = new TokenBlacklistService();
+
+    await expect(service.blacklist(accessToken, undefined)).rejects.toThrow(
+      'Access token expiry is required to blacklist the token.',
+    );
+    await expect(service.blacklist(accessToken, Number.NaN)).rejects.toThrow(
+      'Access token expiry is required to blacklist the token.',
+    );
     expect(setSpy).not.toHaveBeenCalled();
   });
 

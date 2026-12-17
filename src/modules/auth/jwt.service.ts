@@ -77,7 +77,9 @@ export class JwtService {
       sub <= 0 ||
       typeof decoded.email !== 'string' ||
       !isValidRole(decoded.role) ||
-      (decoded.jti !== undefined && typeof decoded.jti !== 'string')
+      (decoded.jti !== undefined && typeof decoded.jti !== 'string') ||
+      typeof decoded.exp !== 'number' ||
+      !Number.isFinite(decoded.exp)
     ) {
       throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
     }
