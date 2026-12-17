@@ -29,7 +29,10 @@ export class AuthController {
   }
 
   async forgotPassword(req: Request, res: Response): Promise<void> {
-    const data = await authService.forgotPassword(req.body as ForgotPasswordInput);
+    const data = await authService.forgotPassword(
+      req.body as ForgotPasswordInput,
+      req.ip ?? req.socket.remoteAddress,
+    );
     sendSuccess(
       req,
       res,
@@ -44,7 +47,10 @@ export class AuthController {
   }
 
   async resetPassword(req: Request, res: Response): Promise<void> {
-    await authService.resetPassword(req.body as ResetPasswordInput);
+    await authService.resetPassword(
+      req.body as ResetPasswordInput,
+      req.ip ?? req.socket.remoteAddress,
+    );
     sendSuccess(
       req,
       res,

@@ -8,6 +8,7 @@ import { env } from '../../src/config/env.js';
 import { logger } from '../../src/config/logger.js';
 import { redis } from '../../src/config/redis.js';
 import {
+  auditLogRepository,
   AuthTokenType,
   authTokenRepository,
   sequelize,
@@ -99,6 +100,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
 
     vi.spyOn(mailService, 'sendOtpEmail').mockResolvedValue(true);
     vi.spyOn(mailService, 'sendPasswordResetEmail').mockResolvedValue(true);
+    vi.spyOn(auditLogRepository, 'append').mockResolvedValue({} as never);
 
     vi.spyOn(sequelize, 'transaction').mockImplementation((async (
       ...args: unknown[]
@@ -869,6 +871,21 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(statuses.filter((s) => s === 400)).toHaveLength(5);
       expect(statuses.filter((s) => s === 429)).toHaveLength(3);
     });
+
+    it('fails closed with 500 INTERNAL_SERVER_ERROR when the Redis verify-otp limiter is unavailable', async () => {
+      await seedUser({ email: 'verify.redis.down@example.com', phone: '0909333445' });
+      vi.spyOn(redis, 'incr').mockRejectedValueOnce(new Error('redis unavailable'));
+
+      const res = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'verify.redis.down@example.com',
+        otpCode: '000000',
+      });
+
+      expect(res.status).toBe(500);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+      expect(res.body.error.message).not.toContain('redis unavailable');
+    });
   });
 
   describe('POST /api/v1/auth/logout (BE-04-2)', () => {
@@ -1258,7 +1275,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(otpTokens[4]!.revokedAt).toBeNull();
     });
 
-    it('rejects unknown, active, and disabled accounts with 400 without consuming quota or sending mail', async () => {
+    it('rejects unknown, active, and disabled accounts with 400 without consuming send quota or sending mail', async () => {
       await seedUser({
         email: 'active.resend@example.com',
         phone: '0909555004',
@@ -1286,7 +1303,12 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
 
       expect(sendOtpMock()).not.toHaveBeenCalled();
       expect(tokens).toHaveLength(0);
-      expect(redisStore.size).toBe(0);
+      expect(redisStore.has('otp_limit:unknown.resend@example.com')).toBe(false);
+      expect(redisStore.has('otp_limit:active.resend@example.com')).toBe(false);
+      expect(redisStore.has('otp_limit:disabled.resend@example.com')).toBe(false);
+      expect(redisStore.get('otp_resend_probe_limit:unknown.resend@example.com')).toBe(1);
+      expect(redisStore.get('otp_resend_probe_limit:active.resend@example.com')).toBe(1);
+      expect(redisStore.get('otp_resend_probe_limit:disabled.resend@example.com')).toBe(1);
     });
 
     it('rejects malformed resend payloads with 400 VALIDATION_FAILED', async () => {
@@ -1337,6 +1359,62 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
 
       expect(res.status).toBe(200);
       expect(expireSpy).toHaveBeenCalledWith(`otp_limit:${quotaEmail}`, 3600, 'NX');
+    });
+
+    it('rate limits repeated non-pending resend probes to 429 RATE_LIMIT_EXCEEDED', async () => {
+      for (let i = 0; i < 5; i += 1) {
+        const res = await request(app)
+          .post('/api/v1/auth/resend-otp')
+          .send({ identifier: 'probe.resend@example.com' });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+      }
+
+      const sixth = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: 'probe.resend@example.com' });
+
+      expect(sixth.status).toBe(429);
+      expect(sixth.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      expect(sendOtpMock()).not.toHaveBeenCalled();
+    });
+
+    it('skips sending OTP email when the token was superseded before delivery', async () => {
+      const email = 'stale.otp@example.com';
+      await seedUser({
+        email,
+        phone: '0909555008',
+        status: UserStatus.PENDING_VERIFY,
+      });
+      vi.spyOn(authTokenRepository, 'findActiveToken').mockResolvedValueOnce(null);
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: email });
+
+      expect(res.status).toBe(200);
+      expect(sendOtpMock()).not.toHaveBeenCalled();
+    });
+
+    it('logs a delivery-failure signal when the OTP email transport returns false', async () => {
+      const email = 'otp.delivery.fail@example.com';
+      await seedUser({
+        email,
+        phone: '0909555009',
+        status: UserStatus.PENDING_VERIFY,
+      });
+      vi.spyOn(mailService, 'sendOtpEmail').mockResolvedValueOnce(false);
+      const errorSpy = vi.spyOn(logger, 'error');
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: email });
+
+      expect(res.status).toBe(200);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ email, emailType: 'OTP_VERIFY' }),
+        'OTP email delivery failed',
+      );
     });
   });
 
@@ -1509,6 +1587,37 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
         expect(res.body.error.message).not.toContain('redis unavailable');
         expect(sendResetMock()).not.toHaveBeenCalled();
         expect(tokens).toHaveLength(0);
+      });
+
+      it('rate limits forgot-password requests per client IP across distinct emails', async () => {
+        for (let i = 0; i < 20; i += 1) {
+          const res = await request(app)
+            .post('/api/v1/auth/forgot-password')
+            .send({ email: `forgot.ip.${i}@example.com` });
+          expect(res.status).toBe(200);
+        }
+
+        const rateLimited = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email: 'forgot.ip.limited@example.com' });
+
+        expect(rateLimited.status).toBe(429);
+        expect(rateLimited.body.success).toBe(false);
+        expect(rateLimited.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+        expect(sendResetMock()).not.toHaveBeenCalled();
+      });
+
+      it('skips sending reset email when the token was superseded before delivery', async () => {
+        const email = 'stale.reset@example.com';
+        await seedUser({ email, phone: '0909556006' });
+        vi.spyOn(authTokenRepository, 'findActiveToken').mockResolvedValueOnce(null);
+
+        const res = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email });
+
+        expect(res.status).toBe(200);
+        expect(sendResetMock()).not.toHaveBeenCalled();
       });
     });
 
@@ -1711,6 +1820,86 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
 
         expect(res.status).toBe(200);
         expect(res.body.data.message).toBe('Password reset successfully.');
+      });
+
+      it('unlocks a temporarily locked account after a successful password reset', async () => {
+        const targetEmail = 'locked.reset@example.com';
+        const user = await seedUser({
+          email: targetEmail,
+          phone: '0909557009',
+          status: UserStatus.LOCKED,
+          failedAttempts: 5,
+          lockedUntil: new Date(Date.now() + 10 * 60 * 1000),
+        });
+        const rawToken = await issueResetToken(targetEmail);
+
+        const resetRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+
+        expect(resetRes.status).toBe(200);
+        expect(user.status).toBe(UserStatus.ACTIVE);
+        expect(user.failedAttempts).toBe(0);
+        expect(user.lockedUntil).toBeNull();
+
+        const loginRes = await request(app).post('/api/v1/auth/login').send({
+          identifier: targetEmail,
+          password: 'NewPassword@456',
+        });
+        expect(loginRes.status).toBe(200);
+      });
+
+      it('appends a PASSWORD_RESET audit log entry without storing password hashes', async () => {
+        const targetEmail = 'audit.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909557010' });
+        const originalHash = user.passwordHash;
+        const rawToken = await issueResetToken(targetEmail);
+
+        const resetRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+        expect(resetRes.status).toBe(200);
+
+        const appendMock = auditLogRepository.append as unknown as ReturnType<typeof vi.fn>;
+        expect(appendMock).toHaveBeenCalledTimes(1);
+        const [auditData, auditOptions] = appendMock.mock.calls[0] as [
+          Record<string, unknown>,
+          { transaction?: unknown },
+        ];
+        expect(auditData).toMatchObject({
+          userId: user.id,
+          action: 'PASSWORD_RESET',
+          entityName: 'users',
+          entityId: user.id,
+          oldValues: null,
+        });
+        expect(auditData.newValues).toMatchObject({
+          passwordChanged: true,
+          sessionsRevoked: true,
+        });
+        expect(typeof auditData.ipAddress).toBe('string');
+        expect(auditOptions.transaction).toBeDefined();
+
+        const serialized = JSON.stringify(auditData);
+        expect(serialized).not.toContain(originalHash);
+        expect(serialized).not.toContain(user.passwordHash);
+      });
+
+      it('rate limits reset-password requests per client IP across attempts', async () => {
+        for (let i = 0; i < 30; i += 1) {
+          const res = await request(app)
+            .post('/api/v1/auth/reset-password')
+            .send({ token: `invalid-token-${i}`, newPassword: 'NewPassword@456' });
+          expect(res.status).toBe(400);
+        }
+
+        const rateLimited = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: 'invalid-token-limited', newPassword: 'NewPassword@456' });
+
+        expect(rateLimited.status).toBe(429);
+        expect(rateLimited.body.success).toBe(false);
+        expect(rateLimited.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
       });
     });
   });
