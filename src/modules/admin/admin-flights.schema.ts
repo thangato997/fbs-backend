@@ -2,6 +2,22 @@ import { z } from 'zod';
 import { FlightStatus } from '../../database/models/Flight.model.js';
 import { CabinClass } from '../../database/models/FlightFareClass.model.js';
 
+export function isValidCalendarDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return false;
+  }
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d || m < 1 || m > 12 || d < 1 || d > 31) {
+    return false;
+  }
+  const candidate = new Date(Date.UTC(y, m - 1, d));
+  return (
+    candidate.getUTCFullYear() === y &&
+    candidate.getUTCMonth() === m - 1 &&
+    candidate.getUTCDate() === d
+  );
+}
+
 export const listAirlinesQuerySchema = z.object({
   isActive: z
     .enum(['true', 'false'])
@@ -44,7 +60,9 @@ export const createFlightScheduleSchema = z
     recurrenceDays: z.array(z.number().int().min(1).max(7)).max(7).optional(),
     recurrenceEndDate: z
       .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/, 'recurrenceEndDate must be YYYY-MM-DD')
+      .refine(isValidCalendarDate, {
+        message: 'recurrenceEndDate phải là ngày hợp lệ theo định dạng YYYY-MM-DD.',
+      })
       .nullable()
       .optional(),
     fareClassAllocations: z.array(fareClassAllocationSchema).min(1),
@@ -75,6 +93,20 @@ export const createFlightScheduleSchema = z
         message: 'Bắt buộc nhập recurrenceEndDate khi chọn lịch bay định kỳ.',
       });
     }
+
+    // Kiểm tra trùng classCode sau khi normalize
+    const seenClassCodes = new Set<string>();
+    data.fareClassAllocations.forEach((item, index) => {
+      const normalized = item.classCode.trim().toUpperCase();
+      if (seenClassCodes.has(normalized)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['fareClassAllocations', index, 'classCode'],
+          message: `Mã hạng vé "${normalized}" bị trùng lặp trong cùng chuyến bay.`,
+        });
+      }
+      seenClassCodes.add(normalized);
+    });
   });
 
 export const flightIdParamSchema = z.object({
