@@ -31,6 +31,7 @@ interface MockUserRecord {
   failedAttempts: number;
   lockedUntil: Date | null;
   loyaltyPoints: number;
+  createdAt: Date;
 }
 
 interface MockTokenRecord {
@@ -135,6 +136,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
         failedAttempts: Number(values.failedAttempts ?? 0),
         lockedUntil: (values.lockedUntil as Date | null) ?? null,
         loyaltyPoints: Number(values.loyaltyPoints ?? 0),
+        createdAt: new Date('2026-01-15T08:00:00.000Z'),
       };
       users.push(record);
       return record as unknown as User;
@@ -242,6 +244,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       failedAttempts: 0,
       lockedUntil: null,
       loyaltyPoints: 1200,
+      createdAt: new Date('2026-01-15T08:00:00.000Z'),
       ...overrides,
     };
     users.push(record);
@@ -955,8 +958,9 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       const otherSession = await request(app)
         .get('/api/v1/member/profile')
         .set('Authorization', `Bearer ${sessionB.accessToken}`);
-      expect(otherSession.status).toBe(404);
-      expect(otherSession.body.error.code).toBe('NOT_FOUND');
+      expect(otherSession.status).toBe(200);
+      expect(otherSession.body.success).toBe(true);
+      expect(otherSession.body.data.email).toBe(user.email);
 
       const otherRefresh = await request(app)
         .post('/api/v1/auth/refresh')

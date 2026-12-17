@@ -10,6 +10,23 @@
     "forgotPasswordSuccess": "Đã gửi liên kết đặt lại mật khẩu (hiệu lực 15 phút).",
     "resetPasswordSuccess": "Đặt lại mật khẩu thành công."
   },
+  "member": {
+    "bookingStatus": {
+      "DRAFT": "Bản nháp",
+      "PENDING_PAYMENT": "Chờ thanh toán",
+      "PAID_PENDING_TICKET": "Đã thanh toán, chờ xuất vé",
+      "TICKETED": "Đã xuất vé",
+      "TICKETING_FAILED": "Xuất vé thất bại",
+      "LATE_PAYMENT": "Thanh toán muộn",
+      "EXPIRED": "Đã hết hạn giữ chỗ",
+      "CANCELLED": "Đã hủy",
+      "SCHEDULE_CHANGED": "Thay đổi lịch bay",
+      "CHANGE_REQUESTED": "Đang yêu cầu đổi vé",
+      "EXCHANGED": "Đã đổi vé",
+      "REFUND_REQUESTED": "Đang yêu cầu hoàn tiền",
+      "REFUNDED": "Đã hoàn tiền"
+    }
+  },
   "errors": {
     "VALIDATION_FAILED": "Dữ liệu đầu vào không hợp lệ.",
     "PASSENGER_AGE_MISMATCH": "Độ tuổi hành khách không phù hợp với loại hành khách đã chọn.",

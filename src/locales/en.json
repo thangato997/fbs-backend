@@ -10,6 +10,23 @@
     "forgotPasswordSuccess": "Password reset link sent (valid for 15 minutes).",
     "resetPasswordSuccess": "Password reset successfully."
   },
+  "member": {
+    "bookingStatus": {
+      "DRAFT": "Draft",
+      "PENDING_PAYMENT": "Pending payment",
+      "PAID_PENDING_TICKET": "Paid, awaiting ticket",
+      "TICKETED": "Ticketed",
+      "TICKETING_FAILED": "Ticketing failed",
+      "LATE_PAYMENT": "Late payment",
+      "EXPIRED": "Expired",
+      "CANCELLED": "Cancelled",
+      "SCHEDULE_CHANGED": "Schedule changed",
+      "CHANGE_REQUESTED": "Change requested",
+      "EXCHANGED": "Exchanged",
+      "REFUND_REQUESTED": "Refund requested",
+      "REFUNDED": "Refunded"
+    }
+  },
   "errors": {
     "VALIDATION_FAILED": "Input validation failed.",
     "PASSENGER_AGE_MISMATCH": "Passenger age does not match the selected passenger type.",
