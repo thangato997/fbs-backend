@@ -16,19 +16,7 @@ import {
 } from '../src/database/models/index.js';
 import { sequelize } from '../src/database/sequelize.js';
 import { jwtService } from '../src/modules/auth/jwt.service.js';
-
-// Mock Redis token blacklist để authenticateJwt không timeout / trả 500 trên CI
-vi.mock('../src/modules/auth/token-blacklist.service.js', () => ({
-  tokenBlacklistService: {
-    isTokenRevoked: vi.fn().mockResolvedValue(false),
-    isRevoked: vi.fn().mockResolvedValue(false),
-    revokeToken: vi.fn().mockResolvedValue(undefined),
-    blacklistToken: vi.fn().mockResolvedValue(undefined),
-  },
-  isTokenRevoked: vi.fn().mockResolvedValue(false),
-  isBlacklisted: vi.fn().mockResolvedValue(false),
-  revokeToken: vi.fn().mockResolvedValue(undefined),
-}));
+import { tokenBlacklistService } from '../src/modules/auth/token-blacklist.service.js';
 
 describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
   const app = createApp();
@@ -45,6 +33,7 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(tokenBlacklistService, 'isBlacklisted').mockResolvedValue(false);
   });
 
   afterEach(() => {
