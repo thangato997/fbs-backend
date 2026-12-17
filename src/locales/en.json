@@ -5,6 +5,9 @@
     "internalError": "An internal server error occurred. Please try again later.",
     "invalidJson": "Malformed JSON request body."
   },
+  "auth": {
+    "logoutSuccess": "Logged out successfully."
+  },
   "errors": {
     "VALIDATION_FAILED": "Input validation failed.",
     "PASSENGER_AGE_MISMATCH": "Passenger age does not match the selected passenger type.",

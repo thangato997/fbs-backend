@@ -1,7 +1,8 @@
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import type { UserRole } from '../database/models/User.model.js';
 import { jwtService } from '../modules/auth/jwt.service.js';
-import { AppError } from '../modules/common/apiResponse.js';
+import { tokenBlacklistService } from '../modules/auth/token-blacklist.service.js';
+import { AppError, asyncHandler } from '../modules/common/apiResponse.js';
 
 function extractBearerToken(req: Request): string | null {
   const authHeader = req.header('authorization');
@@ -13,29 +14,28 @@ function extractBearerToken(req: Request): string | null {
   return match?.[1] ?? null;
 }
 
-export const authenticateJwt: RequestHandler = (
-  req: Request,
-  _res: Response,
-  next: NextFunction,
-): void => {
+export const authenticateJwt: RequestHandler = asyncHandler(async (req: Request, _res, next) => {
   const token = extractBearerToken(req);
   if (!token) {
-    next(new AppError({ statusCode: 401, code: 'UNAUTHORIZED' }));
-    return;
+    throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
   }
 
-  try {
-    const payload = jwtService.verifyAccessToken(token);
-    req.user = {
-      id: payload.sub,
-      email: payload.email,
-      role: payload.role,
-    };
-    next();
-  } catch (error) {
-    next(error);
+  const payload = jwtService.verifyAccessToken(token);
+  if (await tokenBlacklistService.isBlacklisted(token)) {
+    throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
   }
-};
+
+  req.user = {
+    id: payload.sub,
+    email: payload.email,
+    role: payload.role,
+  };
+  req.accessToken = {
+    token,
+    expiresAt: payload.exp,
+  };
+  next();
+});
 
 export function requireRoles(...allowedRoles: UserRole[]): RequestHandler {
   return (req: Request, _res: Response, next: NextFunction): void => {

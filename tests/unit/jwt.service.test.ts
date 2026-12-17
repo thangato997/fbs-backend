@@ -22,6 +22,29 @@ describe('JwtService (BE-04)', () => {
     expect(payload.type).toBe('access');
   });
 
+  it('issues unique access tokens with a jti for the same user within the same second', () => {
+    const first = jwtService.signAccessToken(sampleUser);
+    const second = jwtService.signAccessToken(sampleUser);
+
+    expect(first).not.toBe(second);
+    const firstPayload = jwtService.verifyAccessToken(first);
+    const secondPayload = jwtService.verifyAccessToken(second);
+    expect(firstPayload.jti).toBeTruthy();
+    expect(firstPayload.jti).not.toBe(secondPayload.jti);
+  });
+
+  it('keeps accepting access tokens issued before the jti claim was added', () => {
+    const legacyToken = jwt.sign(
+      { sub: 42, email: 'member@fbs.local', role: UserRole.MEMBER, type: 'access' },
+      env.JWT_ACCESS_SECRET,
+      { algorithm: 'HS256', expiresIn: 60 },
+    );
+
+    const payload = jwtService.verifyAccessToken(legacyToken);
+    expect(payload.sub).toBe(42);
+    expect(payload.jti).toBeUndefined();
+  });
+
   it('signs unique refresh tokens with 7-day expiry', () => {
     const first = jwtService.signRefreshToken(sampleUser);
     const second = jwtService.signRefreshToken(sampleUser);

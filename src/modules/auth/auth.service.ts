@@ -18,12 +18,14 @@ import { AppError } from '../common/apiResponse.js';
 import { mailService } from '../common/mail.service.js';
 import {
   type LoginInput,
+  type LogoutInput,
   normalizeVietnamesePhone,
   type RefreshInput,
   type RegisterInput,
   type VerifyOtpInput,
 } from './auth.schema.js';
 import { jwtService } from './jwt.service.js';
+import { tokenBlacklistService } from './token-blacklist.service.js';
 
 const LOCKOUT_MAX_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
@@ -484,6 +486,14 @@ export class AuthService {
     >(
       { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
       async (transaction) => {
+        const user = await userRepository.findById(payload.sub, {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!user || user.status !== UserStatus.ACTIVE) {
+          return { status: 'UNAUTHORIZED' };
+        }
+
         const storedToken = await authTokenRepository.findActiveToken(
           tokenHash,
           AuthTokenType.REFRESH,
@@ -495,7 +505,14 @@ export class AuthService {
             { tokenHash, tokenType: AuthTokenType.REFRESH },
             { transaction },
           );
-          return existingToken ? { status: 'REPLAY' } : { status: 'UNAUTHORIZED' };
+          if (!existingToken) {
+            return { status: 'UNAUTHORIZED' };
+          }
+
+          await authTokenRepository.revokeAllForUser(payload.sub, AuthTokenType.REFRESH, {
+            transaction,
+          });
+          return { status: 'REPLAY' };
         }
 
         const now = new Date();
@@ -513,26 +530,76 @@ export class AuthService {
           return { status: 'REPLAY' };
         }
 
-        const user = await userRepository.findById(toSafeId(storedToken.userId), { transaction });
-        if (!user || user.status !== UserStatus.ACTIVE) {
-          return { status: 'UNAUTHORIZED' };
-        }
-
         const data = await this.issueTokenPair(user, transaction);
         return { status: 'OK', data };
       },
     );
 
-    if (outcome.status === 'REPLAY') {
-      await authTokenRepository.revokeAllForUser(payload.sub, AuthTokenType.REFRESH);
-      throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
-    }
-
-    if (outcome.status === 'UNAUTHORIZED') {
+    if (outcome.status === 'REPLAY' || outcome.status === 'UNAUTHORIZED') {
       throw new AppError({ statusCode: 401, code: 'UNAUTHORIZED' });
     }
 
     return outcome.data;
+  }
+
+  async logout(
+    userId: number,
+    accessToken: string,
+    accessTokenExpiresAt: number | undefined,
+    input: LogoutInput,
+  ): Promise<void> {
+    const refreshToken = input.refreshToken?.trim();
+
+    if (input.allDevices || refreshToken) {
+      const now = new Date();
+      await sequelize.transaction(
+        { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+        async (transaction) => {
+          await userRepository.findById(userId, {
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+          });
+
+          if (input.allDevices) {
+            await authTokenRepository.revokeAllForUser(userId, AuthTokenType.REFRESH, {
+              transaction,
+            });
+            return;
+          }
+
+          if (!refreshToken) {
+            return;
+          }
+
+          const storedToken = await authTokenRepository.findOne(
+            {
+              userId,
+              tokenType: AuthTokenType.REFRESH,
+              tokenHash: jwtService.hashToken(refreshToken),
+              usedAt: { [Op.is]: null },
+              revokedAt: { [Op.is]: null },
+            },
+            { transaction, lock: transaction.LOCK.UPDATE },
+          );
+          if (!storedToken) {
+            return;
+          }
+
+          await authTokenRepository.updateWhere(
+            { revokedAt: now },
+            {
+              id: toSafeId(storedToken.id),
+              userId,
+              tokenType: AuthTokenType.REFRESH,
+              revokedAt: { [Op.is]: null },
+            },
+            { transaction },
+          );
+        },
+      );
+    }
+
+    await tokenBlacklistService.blacklist(accessToken, accessTokenExpiresAt);
   }
 
   private async issueTokenPair(user: User, transaction?: Transaction): Promise<AuthTokenData> {

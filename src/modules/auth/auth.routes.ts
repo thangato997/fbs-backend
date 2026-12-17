@@ -1,8 +1,15 @@
 import { Router } from 'express';
+import { authenticateJwt } from '../../middlewares/auth.js';
 import { validate } from '../../middlewares/validate.js';
 import { asyncHandler } from '../common/apiResponse.js';
 import { authController } from './auth.controller.js';
-import { loginSchema, refreshSchema, registerSchema, verifyOtpSchema } from './auth.schema.js';
+import {
+  loginSchema,
+  logoutSchema,
+  refreshSchema,
+  registerSchema,
+  verifyOtpSchema,
+} from './auth.schema.js';
 
 export const authRouter = Router();
 
@@ -28,4 +35,11 @@ authRouter.post(
   '/refresh',
   validate({ body: refreshSchema }),
   asyncHandler((req, res) => authController.refresh(req, res)),
+);
+
+authRouter.post(
+  '/logout',
+  authenticateJwt,
+  validate({ body: logoutSchema }),
+  asyncHandler((req, res) => authController.logout(req, res)),
 );
