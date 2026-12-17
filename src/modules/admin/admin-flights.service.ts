@@ -162,4 +162,7 @@ function getLocalParts(date: Date, timeZone: string): LocalDateTimeParts {
     Sun: 7,
   };
   const isoWeekday = weekdayMap[read('weekday')] ?? 1;
-  const dateStr = `${year}-${String
+  const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+
+  return { year, month, day, hour, minute, second, dateStr, isoWeekday };
+} 
