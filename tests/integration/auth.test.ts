@@ -8,6 +8,7 @@ import { env } from '../../src/config/env.js';
 import { logger } from '../../src/config/logger.js';
 import { redis } from '../../src/config/redis.js';
 import {
+  auditLogRepository,
   AuthTokenType,
   authTokenRepository,
   sequelize,
@@ -98,6 +99,8 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
     }) as typeof redis.set);
 
     vi.spyOn(mailService, 'sendOtpEmail').mockResolvedValue(true);
+    vi.spyOn(mailService, 'sendPasswordResetEmail').mockResolvedValue(true);
+    vi.spyOn(auditLogRepository, 'append').mockResolvedValue({} as never);
 
     vi.spyOn(sequelize, 'transaction').mockImplementation((async (
       ...args: unknown[]
@@ -868,6 +871,21 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(statuses.filter((s) => s === 400)).toHaveLength(5);
       expect(statuses.filter((s) => s === 429)).toHaveLength(3);
     });
+
+    it('fails closed with 500 INTERNAL_SERVER_ERROR when the Redis verify-otp limiter is unavailable', async () => {
+      await seedUser({ email: 'verify.redis.down@example.com', phone: '0909333445' });
+      vi.spyOn(redis, 'incr').mockRejectedValueOnce(new Error('redis unavailable'));
+
+      const res = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: 'verify.redis.down@example.com',
+        otpCode: '000000',
+      });
+
+      expect(res.status).toBe(500);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+      expect(res.body.error.message).not.toContain('redis unavailable');
+    });
   });
 
   describe('POST /api/v1/auth/logout (BE-04-2)', () => {
@@ -1139,6 +1157,750 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(res.body.success).toBe(false);
       expect(res.body.error.code).toBe('INTERNAL_SERVER_ERROR');
       expect(res.body.error.message).not.toContain('redis unavailable');
+    });
+  });
+
+  describe('POST /api/v1/auth/resend-otp (BE-05)', () => {
+    const sendOtpMock = () => mailService.sendOtpEmail as ReturnType<typeof vi.fn>;
+    const email = 'resend.user@example.com';
+
+    it('resends a fresh OTP to a pending user, revokes the previous OTP, logs dev OTP, and activates the account with the new code', async () => {
+      const loggerSpy = vi.spyOn(logger, 'info');
+      const registerRes = await request(app).post('/api/v1/auth/register').send({
+        email,
+        phone: '0909555001',
+        fullName: 'Resend User',
+        password: 'Password@123',
+      });
+      expect(registerRes.status).toBe(201);
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: `  ${email.toUpperCase()}  ` });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data).toMatchObject({
+        identifier: email,
+        maskedDestination: 're***@example.com',
+        channel: 'EMAIL',
+        otpExpiresInSeconds: 180,
+        resendAvailableInSeconds: 60,
+        maxAttemptsPerHour: 5,
+        attemptsRemainingInHour: 3,
+      });
+      const otpExpiresAt = new Date(res.body.data.otpExpiresAt as string).getTime();
+      expect(otpExpiresAt).toBeGreaterThan(Date.now() + 170_000);
+      expect(otpExpiresAt).toBeLessThanOrEqual(Date.now() + 181_000);
+
+      expect(sendOtpMock()).toHaveBeenCalledTimes(2);
+      const resentOtp = sendOtpMock().mock.calls[1]![1] as string;
+      expect(resentOtp).toMatch(/^\d{6}$/);
+      expect(loggerSpy).toHaveBeenCalledWith(
+        { email },
+        `[DEV OTP] Verification code for ${email}: ${resentOtp}`,
+      );
+
+      const otpTokens = tokens.filter((token) => token.tokenType === AuthTokenType.OTP_VERIFY);
+      expect(otpTokens).toHaveLength(2);
+      expect(otpTokens[0]!.revokedAt).toBeInstanceOf(Date);
+      expect(otpTokens[1]!.revokedAt).toBeNull();
+      expect(otpTokens[1]!.usedAt).toBeNull();
+      expect(otpTokens[1]!.tokenHash).toBe(jwtService.hashToken(resentOtp));
+
+      const verifyRes = await request(app).post('/api/v1/auth/verify-otp').send({
+        identifier: email,
+        otpCode: resentOtp,
+      });
+      expect(verifyRes.status).toBe(200);
+      expect(users[0]!.status).toBe(UserStatus.ACTIVE);
+    });
+
+    it('accepts a normalized Vietnamese phone identifier and shares the account email OTP quota', async () => {
+      await seedUser({
+        email: 'phone.resend@example.com',
+        phone: '0909555002',
+        status: UserStatus.PENDING_VERIFY,
+      });
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: '+84909555002' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toMatchObject({
+        identifier: 'phone.resend@example.com',
+        maskedDestination: 'ph***@example.com',
+        channel: 'EMAIL',
+        attemptsRemainingInHour: 4,
+      });
+      expect(sendOtpMock()).toHaveBeenCalledWith(
+        'phone.resend@example.com',
+        expect.stringMatching(/^\d{6}$/),
+        3,
+      );
+      expect(redisStore.get('otp_limit:phone.resend@example.com')).toBe(1);
+    });
+
+    it('shares the hourly OTP send quota with register and returns 429 RATE_LIMIT_EXCEEDED on the 6th send', async () => {
+      const quotaEmail = 'quota.resend@example.com';
+      const registerRes = await request(app).post('/api/v1/auth/register').send({
+        email: quotaEmail,
+        phone: '0909555003',
+        fullName: 'Quota User',
+        password: 'Password@123',
+      });
+      expect(registerRes.status).toBe(201);
+
+      for (let i = 0; i < 4; i += 1) {
+        const res = await request(app)
+          .post('/api/v1/auth/resend-otp')
+          .send({ identifier: quotaEmail });
+        expect(res.status).toBe(200);
+        expect(res.body.data.attemptsRemainingInHour).toBe(3 - i);
+      }
+
+      const sixthSend = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: quotaEmail });
+
+      expect(sixthSend.status).toBe(429);
+      expect(sixthSend.body.success).toBe(false);
+      expect(sixthSend.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      expect(sendOtpMock()).toHaveBeenCalledTimes(5);
+      expect(redisStore.get(`otp_limit:${quotaEmail}`)).toBe(6);
+
+      const otpTokens = tokens.filter((token) => token.tokenType === AuthTokenType.OTP_VERIFY);
+      expect(otpTokens).toHaveLength(5);
+      expect(otpTokens[4]!.revokedAt).toBeNull();
+    });
+
+    it('rejects unknown, active, and disabled accounts with 400 without consuming send quota or sending mail', async () => {
+      await seedUser({
+        email: 'active.resend@example.com',
+        phone: '0909555004',
+        status: UserStatus.ACTIVE,
+      });
+      await seedUser({
+        email: 'disabled.resend@example.com',
+        phone: '0909555005',
+        status: UserStatus.DISABLED,
+      });
+
+      for (const identifier of [
+        'unknown.resend@example.com',
+        'active.resend@example.com',
+        'disabled.resend@example.com',
+      ]) {
+        const res = await request(app)
+          .post('/api/v1/auth/resend-otp')
+          .send({ identifier });
+        expect(res.status).toBe(400);
+        expect(res.body.success).toBe(false);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+        expect(res.body.error.details?.[0]?.field).toBe('identifier');
+      }
+
+      expect(sendOtpMock()).not.toHaveBeenCalled();
+      expect(tokens).toHaveLength(0);
+      expect(redisStore.has('otp_limit:unknown.resend@example.com')).toBe(false);
+      expect(redisStore.has('otp_limit:active.resend@example.com')).toBe(false);
+      expect(redisStore.has('otp_limit:disabled.resend@example.com')).toBe(false);
+      expect(redisStore.get('otp_resend_probe_limit:unknown.resend@example.com')).toBe(1);
+      expect(redisStore.get('otp_resend_probe_limit:active.resend@example.com')).toBe(1);
+      expect(redisStore.get('otp_resend_probe_limit:disabled.resend@example.com')).toBe(1);
+    });
+
+    it('rejects malformed resend payloads with 400 VALIDATION_FAILED', async () => {
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: '   ' });
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_FAILED');
+      expect(sendOtpMock()).not.toHaveBeenCalled();
+      expect(tokens).toHaveLength(0);
+    });
+
+    it('fails closed with 500 INTERNAL_SERVER_ERROR when the Redis quota store is unavailable', async () => {
+      await seedUser({
+        email: 'redis.down@example.com',
+        phone: '0909555006',
+        status: UserStatus.PENDING_VERIFY,
+      });
+      vi.spyOn(redis, 'incr').mockRejectedValueOnce(new Error('redis unavailable'));
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: 'redis.down@example.com' });
+
+      expect(res.status).toBe(500);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+      expect(res.body.error.message).not.toContain('redis unavailable');
+      expect(sendOtpMock()).not.toHaveBeenCalled();
+      expect(tokens).toHaveLength(0);
+    });
+
+    it('repairs a missing quota TTL by issuing EXPIRE NX on every send', async () => {
+      const quotaEmail = 'ttl.resend@example.com';
+      await seedUser({
+        email: quotaEmail,
+        phone: '0909555007',
+        status: UserStatus.PENDING_VERIFY,
+      });
+      redisStore.set(`otp_limit:${quotaEmail}`, 2);
+      const expireSpy = redis.expire as unknown as ReturnType<typeof vi.fn>;
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: quotaEmail });
+
+      expect(res.status).toBe(200);
+      expect(expireSpy).toHaveBeenCalledWith(`otp_limit:${quotaEmail}`, 3600, 'NX');
+    });
+
+    it('rate limits repeated non-pending resend probes to 429 RATE_LIMIT_EXCEEDED', async () => {
+      for (let i = 0; i < 5; i += 1) {
+        const res = await request(app)
+          .post('/api/v1/auth/resend-otp')
+          .send({ identifier: 'probe.resend@example.com' });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+      }
+
+      const sixth = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: 'probe.resend@example.com' });
+
+      expect(sixth.status).toBe(429);
+      expect(sixth.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      expect(sendOtpMock()).not.toHaveBeenCalled();
+    });
+
+    it('skips sending OTP email when the token was superseded before delivery', async () => {
+      const email = 'stale.otp@example.com';
+      await seedUser({
+        email,
+        phone: '0909555008',
+        status: UserStatus.PENDING_VERIFY,
+      });
+      vi.spyOn(authTokenRepository, 'findActiveToken').mockResolvedValueOnce(null);
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: email });
+
+      expect(res.status).toBe(200);
+      expect(sendOtpMock()).not.toHaveBeenCalled();
+    });
+
+    it('logs a delivery-failure signal when the OTP email transport returns false', async () => {
+      const email = 'otp.delivery.fail@example.com';
+      await seedUser({
+        email,
+        phone: '0909555009',
+        status: UserStatus.PENDING_VERIFY,
+      });
+      vi.spyOn(mailService, 'sendOtpEmail').mockResolvedValueOnce(false);
+      const errorSpy = vi.spyOn(logger, 'error');
+
+      const res = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ identifier: email });
+
+      expect(res.status).toBe(200);
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ email, emailType: 'OTP_VERIFY' }),
+        'OTP email delivery failed',
+      );
+    });
+  });
+
+  describe('Password reset endpoints (BE-05)', () => {
+    const sendResetMock = () => mailService.sendPasswordResetEmail as ReturnType<typeof vi.fn>;
+
+    async function issueResetToken(targetEmail: string): Promise<string> {
+      const res = await request(app)
+        .post('/api/v1/auth/forgot-password')
+        .send({ email: targetEmail });
+      expect(res.status).toBe(200);
+      const calls = sendResetMock().mock.calls;
+      const latest = calls[calls.length - 1] as [string, string, number] | undefined;
+      expect(latest).toBeDefined();
+      return latest![1];
+    }
+
+    function resetTokensOf(userId: number): MockTokenRecord[] {
+      return tokens.filter(
+        (token) => token.userId === userId && token.tokenType === AuthTokenType.RESET_PASSWORD,
+      );
+    }
+
+    describe('POST /api/v1/auth/forgot-password', () => {
+      it('stores a SHA-256 reset token for 15 minutes, sends the reset email, logs dev token, and returns masked data', async () => {
+        const targetEmail = 'reset.user@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909556001' });
+        const loggerSpy = vi.spyOn(logger, 'info');
+
+        const res = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email: '  RESET.User@Example.com  ' });
+
+        expect(res.status).toBe(200);
+        expect(res.body.success).toBe(true);
+        expect(res.body.data).toEqual({
+          maskedEmail: 're***@example.com',
+          expiresInSeconds: 900,
+          message: 'Đã gửi liên kết đặt lại mật khẩu (hiệu lực 15 phút).',
+        });
+
+        expect(sendResetMock()).toHaveBeenCalledTimes(1);
+        const [to, rawToken, expiresMinutes] = sendResetMock().mock.calls[0] as [
+          string,
+          string,
+          number,
+        ];
+        expect(to).toBe(targetEmail);
+        expect(rawToken).toMatch(/^[a-f0-9]{64}$/);
+        expect(expiresMinutes).toBe(15);
+
+        const resetTokens = resetTokensOf(user.id);
+        expect(resetTokens).toHaveLength(1);
+        const stored = resetTokens[0]!;
+        expect(stored.tokenHash).toBe(jwtService.hashToken(rawToken));
+        expect(stored.tokenHash).not.toBe(rawToken);
+        expect(stored.usedAt).toBeNull();
+        expect(stored.revokedAt).toBeNull();
+        expect(stored.expiresAt.getTime()).toBeGreaterThan(Date.now() + 14 * 60 * 1000);
+        expect(stored.expiresAt.getTime()).toBeLessThanOrEqual(
+          Date.now() + 15 * 60 * 1000 + 1000,
+        );
+
+        expect(loggerSpy).toHaveBeenCalledWith(
+          { email: targetEmail },
+          expect.stringContaining('[DEV RESET PASSWORD]'),
+        );
+        const loggedMessage = loggerSpy.mock.calls.find((call) =>
+          String(call[1]).includes('[DEV RESET PASSWORD]'),
+        )?.[1];
+        expect(String(loggedMessage)).toContain(rawToken);
+      });
+
+      it('returns the same generic 200 for an unknown email without sending mail or storing a token', async () => {
+        const res = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email: 'nobody@example.com' });
+
+        expect(res.status).toBe(200);
+        expect(res.body.success).toBe(true);
+        expect(res.body.data).toEqual({
+          maskedEmail: 'no***@example.com',
+          expiresInSeconds: 900,
+          message: 'Đã gửi liên kết đặt lại mật khẩu (hiệu lực 15 phút).',
+        });
+        expect(sendResetMock()).not.toHaveBeenCalled();
+        expect(tokens).toHaveLength(0);
+        expect(redisStore.get('forgot_password_limit:nobody@example.com')).toBe(1);
+      });
+
+      it('rejects a malformed email with 400 VALIDATION_FAILED', async () => {
+        const res = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email: 'not-an-email' });
+
+        expect(res.status).toBe(400);
+        expect(res.body.success).toBe(false);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+        expect(sendResetMock()).not.toHaveBeenCalled();
+        expect(tokens).toHaveLength(0);
+      });
+
+      it('localizes the forgot-password success message in English', async () => {
+        await seedUser({ email: 'english.reset@example.com', phone: '0909556002' });
+
+        const res = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .set('Accept-Language', 'en')
+          .send({ email: 'english.reset@example.com' });
+
+        expect(res.status).toBe(200);
+        expect(res.body.data.message).toBe('Password reset link sent (valid for 15 minutes).');
+      });
+
+      it('revokes previously issued reset tokens whenever a new reset email is requested', async () => {
+        const targetEmail = 'revoke.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909556003' });
+
+        const firstToken = await issueResetToken(targetEmail);
+        const secondToken = await issueResetToken(targetEmail);
+
+        const resetTokens = resetTokensOf(user.id);
+        expect(resetTokens).toHaveLength(2);
+        expect(resetTokens[0]!.revokedAt).toBeInstanceOf(Date);
+        expect(resetTokens[1]!.revokedAt).toBeNull();
+        expect(resetTokens[0]!.tokenHash).toBe(jwtService.hashToken(firstToken));
+        expect(resetTokens[1]!.tokenHash).toBe(jwtService.hashToken(secondToken));
+
+        const oldTokenRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: firstToken, newPassword: 'NewPassword@456' });
+        expect(oldTokenRes.status).toBe(400);
+        expect(oldTokenRes.body.error.code).toBe('VALIDATION_FAILED');
+      });
+
+      it('rate limits reset password requests to 5 per hour and returns 429 RATE_LIMIT_EXCEEDED on the 6th', async () => {
+        const targetEmail = 'limit.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909556004' });
+
+        for (let i = 0; i < 5; i += 1) {
+          const res = await request(app)
+            .post('/api/v1/auth/forgot-password')
+            .send({ email: targetEmail });
+          expect(res.status).toBe(200);
+        }
+
+        const sixth = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email: targetEmail });
+
+        expect(sixth.status).toBe(429);
+        expect(sixth.body.success).toBe(false);
+        expect(sixth.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+        expect(sendResetMock()).toHaveBeenCalledTimes(5);
+        expect(resetTokensOf(user.id)).toHaveLength(5);
+        expect(redisStore.get(`forgot_password_limit:${targetEmail}`)).toBe(6);
+      });
+
+      it('fails closed with 500 INTERNAL_SERVER_ERROR when the Redis quota store is unavailable', async () => {
+        await seedUser({ email: 'reset.redis.down@example.com', phone: '0909556005' });
+        vi.spyOn(redis, 'incr').mockRejectedValueOnce(new Error('redis unavailable'));
+
+        const res = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email: 'reset.redis.down@example.com' });
+
+        expect(res.status).toBe(500);
+        expect(res.body.success).toBe(false);
+        expect(res.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+        expect(res.body.error.message).not.toContain('redis unavailable');
+        expect(sendResetMock()).not.toHaveBeenCalled();
+        expect(tokens).toHaveLength(0);
+      });
+
+      it('rate limits forgot-password requests per client IP across distinct emails', async () => {
+        for (let i = 0; i < 20; i += 1) {
+          const res = await request(app)
+            .post('/api/v1/auth/forgot-password')
+            .send({ email: `forgot.ip.${i}@example.com` });
+          expect(res.status).toBe(200);
+        }
+
+        const rateLimited = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email: 'forgot.ip.limited@example.com' });
+
+        expect(rateLimited.status).toBe(429);
+        expect(rateLimited.body.success).toBe(false);
+        expect(rateLimited.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+        expect(sendResetMock()).not.toHaveBeenCalled();
+      });
+
+      it('skips sending reset email when the token was superseded before delivery', async () => {
+        const email = 'stale.reset@example.com';
+        await seedUser({ email, phone: '0909556006' });
+        vi.spyOn(authTokenRepository, 'findActiveToken').mockResolvedValueOnce(null);
+
+        const res = await request(app)
+          .post('/api/v1/auth/forgot-password')
+          .send({ email });
+
+        expect(res.status).toBe(200);
+        expect(sendResetMock()).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('POST /api/v1/auth/reset-password', () => {
+      it('resets the password with a valid one-time token, invalidates it immediately, and rejects the second use', async () => {
+        const targetEmail = 'reset.ok@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909557001' });
+        const rawToken = await issueResetToken(targetEmail);
+
+        const res = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: ` ${rawToken} `, newPassword: 'NewPassword@456' });
+
+        expect(res.status).toBe(200);
+        expect(res.body.success).toBe(true);
+        expect(res.body.data).toEqual({ message: 'Đặt lại mật khẩu thành công.' });
+        expect(await bcrypt.compare('NewPassword@456', user.passwordHash)).toBe(true);
+        expect(await bcrypt.compare('Password@123', user.passwordHash)).toBe(false);
+
+        const stored = resetTokensOf(user.id)[0]!;
+        expect(stored.usedAt).toBeInstanceOf(Date);
+        expect(stored.revokedAt).toBeInstanceOf(Date);
+
+        const reuse = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'AnotherPassword@789' });
+        expect(reuse.status).toBe(400);
+        expect(reuse.body.success).toBe(false);
+        expect(reuse.body.error.code).toBe('VALIDATION_FAILED');
+        expect(await bcrypt.compare('NewPassword@456', user.passwordHash)).toBe(true);
+
+        const oldPasswordLogin = await request(app).post('/api/v1/auth/login').send({
+          identifier: targetEmail,
+          password: 'Password@123',
+        });
+        expect(oldPasswordLogin.status).toBe(401);
+
+        const newPasswordLogin = await request(app).post('/api/v1/auth/login').send({
+          identifier: targetEmail,
+          password: 'NewPassword@456',
+        });
+        expect(newPasswordLogin.status).toBe(200);
+        expect(newPasswordLogin.body.data.accessToken).toBeTruthy();
+      });
+
+      it('rejects an expired reset token with 400 TOKEN_EXPIRED without changing the password', async () => {
+        const targetEmail = 'expired.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909557002' });
+        const rawToken = await issueResetToken(targetEmail);
+        const stored = resetTokensOf(user.id)[0]!;
+        const originalHash = user.passwordHash;
+        stored.expiresAt = new Date(Date.now() - 1000);
+
+        const res = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('TOKEN_EXPIRED');
+        expect(user.passwordHash).toBe(originalHash);
+        expect(stored.usedAt).toBeNull();
+      });
+
+      it('rejects an unknown token with 400 VALIDATION_FAILED without changing the password', async () => {
+        const user = await seedUser({
+          email: 'invalid.reset@example.com',
+          phone: '0909557003',
+        });
+        const originalHash = user.passwordHash;
+
+        const res = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: 'not-a-real-reset-token', newPassword: 'NewPassword@456' });
+
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+        expect(res.body.error.details?.[0]?.field).toBe('token');
+        expect(user.passwordHash).toBe(originalHash);
+      });
+
+      it('rejects OTP_VERIFY tokens for password reset', async () => {
+        const user = await seedUser({
+          email: 'wrong-type.reset@example.com',
+          phone: '0909557004',
+        });
+        const rawToken = 'otp-token-must-not-reset-password';
+        tokens.push({
+          id: nextTokenId++,
+          userId: user.id,
+          tokenType: AuthTokenType.OTP_VERIFY,
+          tokenHash: jwtService.hashToken(rawToken),
+          expiresAt: new Date(Date.now() + 180_000),
+          usedAt: null,
+          revokedAt: null,
+        });
+        const originalHash = user.passwordHash;
+
+        const res = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+        expect(user.passwordHash).toBe(originalHash);
+        expect(tokens[0]!.usedAt).toBeNull();
+      });
+
+      it('rejects a weak newPassword with 400 VALIDATION_FAILED and leaves the token usable', async () => {
+        const targetEmail = 'weak.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909557005' });
+        const rawToken = await issueResetToken(targetEmail);
+        const originalHash = user.passwordHash;
+        const stored = resetTokensOf(user.id)[0]!;
+
+        const weakRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'weakpass' });
+
+        expect(weakRes.status).toBe(400);
+        expect(weakRes.body.error.code).toBe('VALIDATION_FAILED');
+        expect(user.passwordHash).toBe(originalHash);
+        expect(stored.usedAt).toBeNull();
+        expect(stored.revokedAt).toBeNull();
+
+        const retryRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+        expect(retryRes.status).toBe(200);
+        expect(await bcrypt.compare('NewPassword@456', user.passwordHash)).toBe(true);
+      });
+
+      it('does not change the password when the atomic token consumption loses a race', async () => {
+        const targetEmail = 'race.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909557006' });
+        const rawToken = await issueResetToken(targetEmail);
+        const originalHash = user.passwordHash;
+        vi.spyOn(authTokenRepository, 'updateWhere').mockResolvedValueOnce(0);
+
+        const res = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_FAILED');
+        expect(user.passwordHash).toBe(originalHash);
+      });
+
+      it('revokes all active refresh-token sessions after a successful password reset', async () => {
+        const targetEmail = 'sessions.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909557008' });
+        const firstLogin = await request(app).post('/api/v1/auth/login').send({
+          identifier: targetEmail,
+          password: 'Password@123',
+        });
+        const secondLogin = await request(app).post('/api/v1/auth/login').send({
+          identifier: targetEmail,
+          password: 'Password@123',
+        });
+        expect(firstLogin.status).toBe(200);
+        expect(secondLogin.status).toBe(200);
+
+        const rawToken = await issueResetToken(targetEmail);
+        const resetRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+        expect(resetRes.status).toBe(200);
+
+        const refreshTokens = tokens.filter(
+          (token) => token.userId === user.id && token.tokenType === AuthTokenType.REFRESH,
+        );
+        expect(refreshTokens).toHaveLength(2);
+        expect(refreshTokens.every((token) => token.revokedAt instanceof Date)).toBe(true);
+
+        const oldSessionRefresh = await request(app)
+          .post('/api/v1/auth/refresh')
+          .send({ refreshToken: firstLogin.body.data.refreshToken });
+        expect(oldSessionRefresh.status).toBe(401);
+        expect(oldSessionRefresh.body.error.code).toBe('UNAUTHORIZED');
+
+        const newSession = await request(app).post('/api/v1/auth/login').send({
+          identifier: targetEmail,
+          password: 'NewPassword@456',
+        });
+        expect(newSession.status).toBe(200);
+        const newRefresh = await request(app)
+          .post('/api/v1/auth/refresh')
+          .send({ refreshToken: newSession.body.data.refreshToken });
+        expect(newRefresh.status).toBe(200);
+      });
+
+      it('localizes the reset-password success message in English', async () => {
+        const targetEmail = 'english.ok.reset@example.com';
+        await seedUser({ email: targetEmail, phone: '0909557007' });
+        const rawToken = await issueResetToken(targetEmail);
+
+        const res = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .set('Accept-Language', 'en')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+
+        expect(res.status).toBe(200);
+        expect(res.body.data.message).toBe('Password reset successfully.');
+      });
+
+      it('unlocks a temporarily locked account after a successful password reset', async () => {
+        const targetEmail = 'locked.reset@example.com';
+        const user = await seedUser({
+          email: targetEmail,
+          phone: '0909557009',
+          status: UserStatus.LOCKED,
+          failedAttempts: 5,
+          lockedUntil: new Date(Date.now() + 10 * 60 * 1000),
+        });
+        const rawToken = await issueResetToken(targetEmail);
+
+        const resetRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+
+        expect(resetRes.status).toBe(200);
+        expect(user.status).toBe(UserStatus.ACTIVE);
+        expect(user.failedAttempts).toBe(0);
+        expect(user.lockedUntil).toBeNull();
+
+        const loginRes = await request(app).post('/api/v1/auth/login').send({
+          identifier: targetEmail,
+          password: 'NewPassword@456',
+        });
+        expect(loginRes.status).toBe(200);
+      });
+
+      it('appends a PASSWORD_RESET audit log entry without storing password hashes', async () => {
+        const targetEmail = 'audit.reset@example.com';
+        const user = await seedUser({ email: targetEmail, phone: '0909557010' });
+        const originalHash = user.passwordHash;
+        const rawToken = await issueResetToken(targetEmail);
+
+        const resetRes = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: rawToken, newPassword: 'NewPassword@456' });
+        expect(resetRes.status).toBe(200);
+
+        const appendMock = auditLogRepository.append as unknown as ReturnType<typeof vi.fn>;
+        expect(appendMock).toHaveBeenCalledTimes(1);
+        const [auditData, auditOptions] = appendMock.mock.calls[0] as [
+          Record<string, unknown>,
+          { transaction?: unknown },
+        ];
+        expect(auditData).toMatchObject({
+          userId: user.id,
+          action: 'PASSWORD_RESET',
+          entityName: 'users',
+          entityId: user.id,
+          oldValues: null,
+        });
+        expect(auditData.newValues).toMatchObject({
+          passwordChanged: true,
+          sessionsRevoked: true,
+        });
+        expect(typeof auditData.ipAddress).toBe('string');
+        expect(auditOptions.transaction).toBeDefined();
+
+        const serialized = JSON.stringify(auditData);
+        expect(serialized).not.toContain(originalHash);
+        expect(serialized).not.toContain(user.passwordHash);
+      });
+
+      it('rate limits reset-password requests per client IP across attempts', async () => {
+        for (let i = 0; i < 30; i += 1) {
+          const res = await request(app)
+            .post('/api/v1/auth/reset-password')
+            .send({ token: `invalid-token-${i}`, newPassword: 'NewPassword@456' });
+          expect(res.status).toBe(400);
+        }
+
+        const rateLimited = await request(app)
+          .post('/api/v1/auth/reset-password')
+          .send({ token: 'invalid-token-limited', newPassword: 'NewPassword@456' });
+
+        expect(rateLimited.status).toBe(429);
+        expect(rateLimited.body.success).toBe(false);
+        expect(rateLimited.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+      });
     });
   });
 });

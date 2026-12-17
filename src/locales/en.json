@@ -6,7 +6,9 @@
     "invalidJson": "Malformed JSON request body."
   },
   "auth": {
-    "logoutSuccess": "Logged out successfully."
+    "logoutSuccess": "Logged out successfully.",
+    "forgotPasswordSuccess": "Password reset link sent (valid for 15 minutes).",
+    "resetPasswordSuccess": "Password reset successfully."
   },
   "errors": {
     "VALIDATION_FAILED": "Input validation failed.",

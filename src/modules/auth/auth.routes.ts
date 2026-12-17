@@ -4,10 +4,13 @@ import { validate } from '../../middlewares/validate.js';
 import { asyncHandler } from '../common/apiResponse.js';
 import { authController } from './auth.controller.js';
 import {
+  forgotPasswordSchema,
   loginSchema,
   logoutSchema,
   refreshSchema,
   registerSchema,
+  resendOtpSchema,
+  resetPasswordSchema,
   verifyOtpSchema,
 } from './auth.schema.js';
 
@@ -23,6 +26,24 @@ authRouter.post(
   '/verify-otp',
   validate({ body: verifyOtpSchema }),
   asyncHandler((req, res) => authController.verifyOtp(req, res)),
+);
+
+authRouter.post(
+  '/resend-otp',
+  validate({ body: resendOtpSchema }),
+  asyncHandler((req, res) => authController.resendOtp(req, res)),
+);
+
+authRouter.post(
+  '/forgot-password',
+  validate({ body: forgotPasswordSchema }),
+  asyncHandler((req, res) => authController.forgotPassword(req, res)),
+);
+
+authRouter.post(
+  '/reset-password',
+  validate({ body: resetPasswordSchema }),
+  asyncHandler((req, res) => authController.resetPassword(req, res)),
 );
 
 authRouter.post(
