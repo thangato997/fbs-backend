@@ -25,11 +25,12 @@ function catalogRbac(req: Request, res: Response, next: NextFunction): void {
 }
 
 function flightsRbac(req: Request, res: Response, next: NextFunction): void {
+  // Chỉ duy nhất IROPS notify cho phép CS_STAFF gọi; toàn bộ API quản trị lịch bay chỉ dành cho OPS_ADMIN / SUPER_ADMIN
   if (req.method === 'POST' && /^\/\d+\/irops-notify\/?$/.test(req.path)) {
     allAdminRoles(req, res, next);
     return;
   }
-  catalogRbac(req, res, next);
+  opsOrSuperAdmin(req, res, next);
 }
 
 // Baseline guard: only admin/staff roles may access any /admin/* route
@@ -40,9 +41,9 @@ adminRouter.use('/dashboard', allAdminRoles);
 adminRouter.use('/bookings', allAdminRoles);
 adminRouter.use('/refund-exchange-requests', allAdminRoles);
 
-adminRouter.use('/airlines', catalogRbac);
+adminRouter.use('/airlines', opsOrSuperAdmin);
 adminRouter.use('/airports', catalogRbac);
-adminRouter.use('/aircrafts', catalogRbac);
+adminRouter.use('/aircrafts', opsOrSuperAdmin);
 adminRouter.use('/flights', flightsRbac);
 adminRouter.use('/vouchers', catalogRbac);
 
