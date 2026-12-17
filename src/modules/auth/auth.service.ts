@@ -17,11 +17,14 @@ import {
 import { AppError } from '../common/apiResponse.js';
 import { mailService } from '../common/mail.service.js';
 import {
+  type ForgotPasswordInput,
   type LoginInput,
   type LogoutInput,
   normalizeVietnamesePhone,
   type RefreshInput,
   type RegisterInput,
+  type ResendOtpInput,
+  type ResetPasswordInput,
   type VerifyOtpInput,
 } from './auth.schema.js';
 import { jwtService } from './jwt.service.js';
@@ -35,6 +38,9 @@ const OTP_MAX_ATTEMPTS_PER_HOUR = 5;
 const OTP_RATE_LIMIT_WINDOW_SECONDS = 3600;
 const OTP_VERIFY_MAX_ATTEMPTS = 5;
 const OTP_VERIFY_WINDOW_SECONDS = 900;
+const PASSWORD_RESET_TTL_SECONDS = 15 * 60;
+const PASSWORD_RESET_MAX_ATTEMPTS_PER_HOUR = 5;
+const PASSWORD_RESET_RATE_LIMIT_WINDOW_SECONDS = 3600;
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync('DummyPassword@123!', env.BCRYPT_ROUNDS);
 
 export interface UserSummaryDto {
@@ -66,6 +72,11 @@ export interface OtpChallengeData {
   attemptsRemainingInHour: number;
 }
 
+export interface ForgotPasswordResult {
+  maskedEmail: string;
+  expiresInSeconds: number;
+}
+
 function toUserSummary(user: User): UserSummaryDto {
   return {
     id: toSafeId(user.id),
@@ -87,6 +98,15 @@ function maskEmail(email: string): string {
   return `${visible}***@${domain}`;
 }
 
+function normalizeIdentifier(rawIdentifier: string): { isEmail: boolean; identifier: string } {
+  const trimmed = rawIdentifier.trim();
+  const isEmail = trimmed.includes('@');
+  return {
+    isEmail,
+    identifier: isEmail ? trimmed.toLowerCase() : normalizeVietnamesePhone(trimmed),
+  };
+}
+
 function timingSafeHexEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'hex');
   const bufB = Buffer.from(b, 'hex');
@@ -96,28 +116,100 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function invalidResetTokenError(): AppError {
+  return new AppError({
+    statusCode: 400,
+    code: 'VALIDATION_FAILED',
+    details: [{ field: 'token', reason: 'Invalid or already used reset token.' }],
+  });
+}
+
+function expiredResetTokenError(): AppError {
+  return new AppError({
+    statusCode: 400,
+    code: 'TOKEN_EXPIRED',
+    details: [{ field: 'token', reason: 'Reset token has expired.' }],
+  });
+}
+
 export class AuthService {
-  private async consumeOtpSendQuota(identifier: string): Promise<number> {
-    const key = `otp_limit:${identifier}`;
+  private async consumeHourlyQuota(
+    key: string,
+    maxAttempts: number,
+    windowSeconds: number,
+    label: string,
+  ): Promise<number> {
     let attempts = 1;
     try {
       attempts = await redis.incr(key);
-      if (attempts === 1) {
-        await redis.expire(key, OTP_RATE_LIMIT_WINDOW_SECONDS);
-      }
+      // EXPIRE NX preserves an existing fixed window and repairs a key missing its TTL.
+      await redis.expire(key, windowSeconds, 'NX');
     } catch (error) {
-      logger.warn({ err: error, key }, 'Redis unavailable for OTP rate limiting; skipping check');
-      return OTP_MAX_ATTEMPTS_PER_HOUR - 1;
+      logger.error({ err: error, key }, `Redis unavailable for ${label}; rejecting request`);
+      throw new AppError({
+        statusCode: 500,
+        code: 'INTERNAL_SERVER_ERROR',
+      });
     }
 
-    if (attempts > OTP_MAX_ATTEMPTS_PER_HOUR) {
+    if (attempts > maxAttempts) {
       throw new AppError({
         statusCode: 429,
         code: 'RATE_LIMIT_EXCEEDED',
       });
     }
 
-    return Math.max(0, OTP_MAX_ATTEMPTS_PER_HOUR - attempts);
+    return Math.max(0, maxAttempts - attempts);
+  }
+
+  private consumeOtpSendQuota(email: string): Promise<number> {
+    return this.consumeHourlyQuota(
+      `otp_limit:${email}`,
+      OTP_MAX_ATTEMPTS_PER_HOUR,
+      OTP_RATE_LIMIT_WINDOW_SECONDS,
+      'OTP rate limiting',
+    );
+  }
+
+  private async consumePasswordResetQuota(email: string): Promise<void> {
+    await this.consumeHourlyQuota(
+      `forgot_password_limit:${email}`,
+      PASSWORD_RESET_MAX_ATTEMPTS_PER_HOUR,
+      PASSWORD_RESET_RATE_LIMIT_WINDOW_SECONDS,
+      'password reset rate limiting',
+    );
+  }
+
+  private logDevOtp(email: string, otpCode: string): void {
+    if (env.NODE_ENV === 'development' || env.NODE_ENV === 'test') {
+      logger.info({ email }, `[DEV OTP] Verification code for ${email}: ${otpCode}`);
+    }
+  }
+
+  private logDevPasswordReset(email: string, resetToken: string): void {
+    if (env.NODE_ENV === 'development' || env.NODE_ENV === 'test') {
+      logger.info(
+        { email },
+        `[DEV RESET PASSWORD] Password reset token for ${email}: ${resetToken}`,
+      );
+    }
+  }
+
+  private buildOtpChallenge(
+    email: string,
+    otpExpiresAt: Date,
+    attemptsRemainingInHour: number,
+  ): OtpChallengeData {
+    return {
+      identifier: email,
+      maskedDestination: maskEmail(email),
+      channel: 'EMAIL',
+      otpExpiresInSeconds: OTP_TTL_SECONDS,
+      otpExpiresAt: otpExpiresAt.toISOString(),
+      resendAvailableInSeconds: OTP_RESEND_SECONDS,
+      maxAttemptsPerHour: OTP_MAX_ATTEMPTS_PER_HOUR,
+      attemptsRemainingInHour,
+    };
   }
 
   private async consumeVerifyOtpAttempt(key: string): Promise<void> {
@@ -229,22 +321,75 @@ export class AuthService {
       throw error;
     }
 
-    if (env.NODE_ENV === 'development' || env.NODE_ENV === 'test') {
-      logger.info({ email }, `[DEV OTP] Verification code for ${email}: ${otpCode}`);
-    }
+    this.logDevOtp(email, otpCode);
 
     await mailService.sendOtpEmail(email, otpCode, OTP_TTL_SECONDS / 60);
 
-    return {
-      identifier: email,
-      maskedDestination: maskEmail(email),
-      channel: 'EMAIL',
-      otpExpiresInSeconds: OTP_TTL_SECONDS,
-      otpExpiresAt: otpExpiresAt.toISOString(),
-      resendAvailableInSeconds: OTP_RESEND_SECONDS,
-      maxAttemptsPerHour: OTP_MAX_ATTEMPTS_PER_HOUR,
-      attemptsRemainingInHour,
-    };
+    return this.buildOtpChallenge(email, otpExpiresAt, attemptsRemainingInHour);
+  }
+
+  async resendOtp(input: ResendOtpInput): Promise<OtpChallengeData> {
+    const { isEmail, identifier } = normalizeIdentifier(input.identifier);
+    const user = isEmail
+      ? await userRepository.findByEmail(identifier)
+      : await userRepository.findByPhone(identifier);
+
+    if (!user || user.status !== UserStatus.PENDING_VERIFY) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_FAILED',
+        details: [{ field: 'identifier', reason: 'Account is not pending OTP verification.' }],
+      });
+    }
+
+    const email = user.email.trim().toLowerCase();
+    const attemptsRemainingInHour = await this.consumeOtpSendQuota(email);
+
+    const otpCode = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = jwtService.hashToken(otpCode);
+    const otpExpiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000);
+
+    type ResendOutcome = { status: 'OK'; email: string } | { status: 'NOT_PENDING' };
+    const outcome = await sequelize.transaction<ResendOutcome>(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const queryOptions = { transaction, lock: transaction.LOCK.UPDATE };
+        const lockedUser = isEmail
+          ? await userRepository.findByEmail(identifier, queryOptions)
+          : await userRepository.findByPhone(identifier, queryOptions);
+        if (!lockedUser || lockedUser.status !== UserStatus.PENDING_VERIFY) {
+          return { status: 'NOT_PENDING' };
+        }
+
+        const userId = toSafeId(lockedUser.id);
+        await authTokenRepository.revokeAllForUser(userId, AuthTokenType.OTP_VERIFY, {
+          transaction,
+        });
+        await authTokenRepository.create(
+          {
+            userId,
+            tokenType: AuthTokenType.OTP_VERIFY,
+            tokenHash: otpHash,
+            expiresAt: otpExpiresAt,
+          },
+          { transaction },
+        );
+        return { status: 'OK', email: lockedUser.email.trim().toLowerCase() };
+      },
+    );
+
+    if (outcome.status !== 'OK') {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_FAILED',
+        details: [{ field: 'identifier', reason: 'Account is not pending OTP verification.' }],
+      });
+    }
+
+    this.logDevOtp(outcome.email, otpCode);
+    await mailService.sendOtpEmail(outcome.email, otpCode, OTP_TTL_SECONDS / 60);
+
+    return this.buildOtpChallenge(outcome.email, otpExpiresAt, attemptsRemainingInHour);
   }
 
   async verifyOtp(input: VerifyOtpInput): Promise<AuthTokenData> {
@@ -379,6 +524,162 @@ export class AuthService {
 
     await this.clearVerifyOtpFailures(rateLimitKey);
     return outcome.data;
+  }
+
+  async forgotPassword(input: ForgotPasswordInput): Promise<ForgotPasswordResult> {
+    const email = input.email.trim().toLowerCase();
+    await this.consumePasswordResetQuota(email);
+
+    const result: ForgotPasswordResult = {
+      maskedEmail: maskEmail(email),
+      expiresInSeconds: PASSWORD_RESET_TTL_SECONDS,
+    };
+
+    const user = await userRepository.findByEmail(email);
+    if (!user) {
+      return result;
+    }
+
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    const resetTokenHash = jwtService.hashToken(resetToken);
+    const expiresAt = new Date(Date.now() + PASSWORD_RESET_TTL_SECONDS * 1000);
+
+    const issued = await sequelize.transaction<boolean>(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const lockedUser = await userRepository.findByEmail(email, {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!lockedUser) {
+          return false;
+        }
+
+        const userId = toSafeId(lockedUser.id);
+        await authTokenRepository.revokeAllForUser(userId, AuthTokenType.RESET_PASSWORD, {
+          transaction,
+        });
+        await authTokenRepository.create(
+          {
+            userId,
+            tokenType: AuthTokenType.RESET_PASSWORD,
+            tokenHash: resetTokenHash,
+            expiresAt,
+          },
+          { transaction },
+        );
+        return true;
+      },
+    );
+
+    if (issued) {
+      this.logDevPasswordReset(email, resetToken);
+      await mailService.sendPasswordResetEmail(
+        email,
+        resetToken,
+        PASSWORD_RESET_TTL_SECONDS / 60,
+      );
+    }
+
+    return result;
+  }
+
+  async resetPassword(input: ResetPasswordInput): Promise<void> {
+    const tokenHash = jwtService.hashToken(input.token.trim());
+    const previewToken = await authTokenRepository.findOne({
+      tokenHash,
+      tokenType: AuthTokenType.RESET_PASSWORD,
+    });
+    if (
+      !previewToken ||
+      previewToken.usedAt ||
+      previewToken.revokedAt ||
+      !timingSafeHexEqual(previewToken.tokenHash, tokenHash)
+    ) {
+      throw invalidResetTokenError();
+    }
+    if (previewToken.expiresAt.getTime() <= Date.now()) {
+      throw expiredResetTokenError();
+    }
+
+    const newPasswordHash = await bcrypt.hash(input.newPassword, env.BCRYPT_ROUNDS);
+    const userId = toSafeId(previewToken.userId);
+    const tokenId = toSafeId(previewToken.id);
+
+    type ResetOutcome = { status: 'OK' } | { status: 'INVALID' } | { status: 'EXPIRED' };
+
+    const outcome = await sequelize.transaction<ResetOutcome>(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (transaction) => {
+        const user = await userRepository.findById(userId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE,
+        });
+        if (!user) {
+          return { status: 'INVALID' };
+        }
+
+        const storedToken = await authTokenRepository.findOne(
+          {
+            id: tokenId,
+            tokenHash,
+            tokenType: AuthTokenType.RESET_PASSWORD,
+          },
+          { transaction, lock: transaction.LOCK.UPDATE },
+        );
+        if (
+          !storedToken ||
+          storedToken.usedAt ||
+          storedToken.revokedAt ||
+          !timingSafeHexEqual(storedToken.tokenHash, tokenHash)
+        ) {
+          return { status: 'INVALID' };
+        }
+        if (storedToken.expiresAt.getTime() <= Date.now()) {
+          return { status: 'EXPIRED' };
+        }
+
+        const now = new Date();
+        const updatedCount = await authTokenRepository.updateWhere(
+          { usedAt: now, revokedAt: now },
+          {
+            id: toSafeId(storedToken.id),
+            tokenType: AuthTokenType.RESET_PASSWORD,
+            usedAt: { [Op.is]: null },
+            revokedAt: { [Op.is]: null },
+          },
+          { transaction },
+        );
+        if (updatedCount !== 1) {
+          return { status: 'INVALID' };
+        }
+
+        const updatedUsers = await userRepository.updateWhere(
+          { passwordHash: newPasswordHash },
+          { id: userId },
+          { transaction },
+        );
+        if (updatedUsers !== 1) {
+          throw new Error('Failed to update password hash.');
+        }
+
+        await authTokenRepository.revokeAllForUser(userId, AuthTokenType.RESET_PASSWORD, {
+          transaction,
+        });
+        await authTokenRepository.revokeAllForUser(userId, AuthTokenType.REFRESH, {
+          transaction,
+        });
+        return { status: 'OK' };
+      },
+    );
+
+    if (outcome.status === 'EXPIRED') {
+      throw expiredResetTokenError();
+    }
+
+    if (outcome.status === 'INVALID') {
+      throw invalidResetTokenError();
+    }
   }
 
   async login(input: LoginInput): Promise<AuthTokenData> {
