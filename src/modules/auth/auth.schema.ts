@@ -41,6 +41,13 @@ export const refreshSchema = z.object({
   refreshToken: z.string().trim().min(1, 'Refresh token is required'),
 });
 
+export const logoutSchema = z
+  .object({
+    refreshToken: z.string().trim().min(1, 'Refresh token cannot be empty').optional(),
+    allDevices: z.boolean().optional().default(false),
+  })
+  .default({ allDevices: false });
+
 export const verifyOtpSchema = z.object({
   identifier: z.string().trim().min(1, 'Identifier is required').max(120),
   otpCode: z
@@ -52,4 +59,5 @@ export const verifyOtpSchema = z.object({
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type RefreshInput = z.infer<typeof refreshSchema>;
+export type LogoutInput = z.infer<typeof logoutSchema>;
 export type VerifyOtpInput = z.infer<typeof verifyOtpSchema>;

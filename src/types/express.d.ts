@@ -7,6 +7,11 @@ export interface AuthenticatedUser {
   role: UserRole;
 }
 
+export interface AuthenticatedAccessToken {
+  token: string;
+  expiresAt?: number;
+}
+
 declare global {
   namespace Express {
     interface Request {
@@ -14,6 +19,7 @@ declare global {
       t: TFunction;
       language: string;
       user?: AuthenticatedUser;
+      accessToken?: AuthenticatedAccessToken;
     }
   }
 }

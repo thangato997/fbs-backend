@@ -1,0 +1,63 @@
+name: Sync Docs Submodule
+
+on:
+  repository_dispatch:
+    types: [fbs-docs-updated]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-docs:
+    name: Update docs submodule and open PR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          submodules: true
+          token: ${{ secrets.SUBMODULE_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Update docs submodule to latest main
+        run: git submodule update --remote docs
+
+      - name: Check for submodule changes
+        id: diff
+        run: |
+          if git diff --quiet docs; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "docs_sha=$(git -C docs rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update PR
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SUBMODULE_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="chore/sync-docs-submodule"
+          git checkout -B "$BRANCH"
+          git add docs
+          git commit -m "chore(docs): sync fbs-docs submodule to ${{ steps.diff.outputs.docs_sha }}"
+          git push --force origin "$BRANCH"
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --base master --state open --json url --jq '.[0].url')
+          if [ -z "$EXISTING_PR" ]; then
+            PR_URL=$(gh pr create \
+              --base master \
+              --head "$BRANCH" \
+              --title "chore(docs): sync fbs-docs submodule to ${{ steps.diff.outputs.docs_sha }}" \
+              --body "Tự động đồng bộ submodule \`docs\` lên commit \`${{ steps.diff.outputs.docs_sha }}\` từ \`thangato997/fbs-docs\` (${{ github.event.client_payload.sha || 'manual' }}).")
+          else
+            PR_URL="$EXISTING_PR"
+          fi
+
+          gh pr merge "$PR_URL" --auto --squash || echo "Auto-merge skipped (requires repo auto-merge setting or review approval)."

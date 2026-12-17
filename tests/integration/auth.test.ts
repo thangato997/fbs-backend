@@ -47,6 +47,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
   let users: MockUserRecord[] = [];
   let tokens: MockTokenRecord[] = [];
   let redisStore = new Map<string, number>();
+  let redisTtlStore = new Map<string, number>();
   let nextUserId = 1;
   let nextTokenId = 1;
 
@@ -55,6 +56,7 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
     users = [];
     tokens = [];
     redisStore = new Map<string, number>();
+    redisTtlStore = new Map<string, number>();
     nextUserId = 1;
     nextTokenId = 1;
 
@@ -78,6 +80,22 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       }
       return deleted;
     }) as typeof redis.del);
+    vi.spyOn(redis, 'set').mockImplementation((async (...args: unknown[]) => {
+      const [rawKey, rawValue, ttlMode, rawTtl] = args;
+      const key = String(rawKey);
+      if (rawValue === null) {
+        redisStore.delete(key);
+        redisTtlStore.delete(key);
+        return null;
+      }
+      redisStore.set(key, Number(rawValue));
+      if (ttlMode === 'EX' && typeof rawTtl === 'number') {
+        redisTtlStore.set(key, rawTtl);
+      } else {
+        redisTtlStore.delete(key);
+      }
+      return 'OK';
+    }) as typeof redis.set);
 
     vi.spyOn(mailService, 'sendOtpEmail').mockResolvedValue(true);
 
@@ -395,6 +413,43 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
         .send({ refreshToken: newRefreshToken });
       expect(followUpRes.status).toBe(401);
       expect(followUpRes.body.error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('revokes all refresh tokens for the user when marking an active token as used reports no change', async () => {
+      const user = await seedUser();
+
+      const firstLogin = await request(app).post('/api/v1/auth/login').send({
+        identifier: 'an.nguyen@email.com',
+        password: 'Password@123',
+      });
+      const secondLogin = await request(app).post('/api/v1/auth/login').send({
+        identifier: '0909888684',
+        password: 'Password@123',
+      });
+      const firstRefreshToken = firstLogin.body.data.refreshToken as string;
+      const secondRefreshToken = secondLogin.body.data.refreshToken as string;
+
+      vi.spyOn(authTokenRepository, 'updateWhere').mockResolvedValueOnce(0);
+
+      const res = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: firstRefreshToken });
+
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+
+      const activeRefreshTokens = tokens.filter(
+        (token) =>
+          token.userId === user.id &&
+          token.tokenType === AuthTokenType.REFRESH &&
+          token.revokedAt === null,
+      );
+      expect(activeRefreshTokens).toHaveLength(0);
+
+      const followUp = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: secondRefreshToken });
+      expect(followUp.status).toBe(401);
     });
   });
 
@@ -812,6 +867,278 @@ const opsCreateFlight = await request(app)
       const statuses = responses.map((r) => r.status);
       expect(statuses.filter((s) => s === 400)).toHaveLength(5);
       expect(statuses.filter((s) => s === 429)).toHaveLength(3);
+    });
+  });
+
+  describe('POST /api/v1/auth/logout (BE-04-2)', () => {
+    async function login(
+      identifier = 'an.nguyen@email.com',
+      password = 'Password@123',
+    ): Promise<{ accessToken: string; refreshToken: string }> {
+      const res = await request(app).post('/api/v1/auth/login').send({ identifier, password });
+      expect(res.status).toBe(200);
+      return {
+        accessToken: res.body.data.accessToken as string,
+        refreshToken: res.body.data.refreshToken as string,
+      };
+    }
+
+    function blacklistKey(accessToken: string): string {
+      return `jwt_blacklist:${jwtService.hashToken(accessToken)}`;
+    }
+
+    function expectAccessTokenBlacklisted(accessToken: string): void {
+      const key = blacklistKey(accessToken);
+      expect(redisStore.get(key)).toBeDefined();
+      const ttl = redisTtlStore.get(key);
+      expect(ttl).toBeDefined();
+      expect(ttl!).toBeGreaterThan(0);
+      expect(ttl!).toBeLessThanOrEqual(env.JWT_ACCESS_EXPIRES_IN);
+    }
+
+    it('logs out one session, revokes only its refresh token, blacklists its access token, and rejects reuse', async () => {
+      const user = await seedUser();
+      const sessionA = await login();
+      const sessionB = await login('0909888684');
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${sessionA.accessToken}`)
+        .send({ refreshToken: sessionA.refreshToken });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.message).toBe('Đăng xuất thành công.');
+
+      const tokenA = tokens.find(
+        (token) =>
+          token.userId === user.id &&
+          token.tokenType === AuthTokenType.REFRESH &&
+          token.tokenHash === jwtService.hashToken(sessionA.refreshToken),
+      );
+      const tokenB = tokens.find(
+        (token) =>
+          token.userId === user.id &&
+          token.tokenType === AuthTokenType.REFRESH &&
+          token.tokenHash === jwtService.hashToken(sessionB.refreshToken),
+      );
+      expect(tokenA?.revokedAt).toBeInstanceOf(Date);
+      expect(tokenB?.revokedAt).toBeNull();
+      expectAccessTokenBlacklisted(sessionA.accessToken);
+      expect(redisStore.has(blacklistKey(sessionB.accessToken))).toBe(false);
+
+      const loggedOutAccess = await request(app)
+        .get('/api/v1/member/profile')
+        .set('Authorization', `Bearer ${sessionA.accessToken}`);
+      expect(loggedOutAccess.status).toBe(401);
+      expect(loggedOutAccess.body.success).toBe(false);
+      expect(loggedOutAccess.body.error.code).toBe('UNAUTHORIZED');
+
+      const otherSession = await request(app)
+        .get('/api/v1/member/profile')
+        .set('Authorization', `Bearer ${sessionB.accessToken}`);
+      expect(otherSession.status).toBe(404);
+      expect(otherSession.body.error.code).toBe('NOT_FOUND');
+
+      const otherRefresh = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: sessionB.refreshToken });
+      expect(otherRefresh.status).toBe(200);
+
+      const revokedRefresh = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: sessionA.refreshToken });
+      expect(revokedRefresh.status).toBe(401);
+      expect(revokedRefresh.body.error.code).toBe('UNAUTHORIZED');
+    });
+
+    it('revokes every active refresh token for the user when allDevices is true', async () => {
+      const user = await seedUser();
+      const otherUser = await seedUser({
+        email: 'other.user@email.com',
+        phone: '0909777666',
+      });
+      const sessionA = await login();
+      const sessionB = await login('0909888684');
+      const otherSession = await login('other.user@email.com');
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${sessionA.accessToken}`)
+        .send({ allDevices: true });
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+
+      const userRefreshTokens = tokens.filter(
+        (token) => token.userId === user.id && token.tokenType === AuthTokenType.REFRESH,
+      );
+      expect(userRefreshTokens).toHaveLength(2);
+      expect(userRefreshTokens.every((token) => token.revokedAt instanceof Date)).toBe(true);
+
+      const otherRefreshToken = tokens.find(
+        (token) =>
+          token.userId === otherUser.id &&
+          token.tokenType === AuthTokenType.REFRESH &&
+          token.tokenHash === jwtService.hashToken(otherSession.refreshToken),
+      );
+      expect(otherRefreshToken?.revokedAt).toBeNull();
+      expectAccessTokenBlacklisted(sessionA.accessToken);
+
+      for (const session of [sessionA, sessionB]) {
+        const refreshRes = await request(app)
+          .post('/api/v1/auth/refresh')
+          .send({ refreshToken: session.refreshToken });
+        expect(refreshRes.status).toBe(401);
+        expect(refreshRes.body.error.code).toBe('UNAUTHORIZED');
+      }
+
+      const otherRefreshRes = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: otherSession.refreshToken });
+      expect(otherRefreshRes.status).toBe(200);
+    });
+
+    it('accepts an omitted body, blacklists the access token, and localizes the success message', async () => {
+      await seedUser();
+      const session = await login();
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${session.accessToken}`)
+        .set('Accept-Language', 'en');
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.message).toBe('Logged out successfully.');
+      expectAccessTokenBlacklisted(session.accessToken);
+
+      const stillActiveRefresh = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: session.refreshToken });
+      expect(stillActiveRefresh.status).toBe(200);
+    });
+
+    it('is idempotent when the supplied refresh token was already revoked', async () => {
+      await seedUser();
+      const firstSession = await login();
+      const secondSession = await login('0909888684');
+
+      const firstLogout = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${firstSession.accessToken}`)
+        .send({ refreshToken: firstSession.refreshToken });
+      expect(firstLogout.status).toBe(200);
+
+      const freshSession = await login();
+      const repeatedLogout = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${freshSession.accessToken}`)
+        .send({ refreshToken: firstSession.refreshToken });
+
+      expect(repeatedLogout.status).toBe(200);
+      expect(repeatedLogout.body.success).toBe(true);
+      expectAccessTokenBlacklisted(freshSession.accessToken);
+
+      const unrelatedSession = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: secondSession.refreshToken });
+      expect(unrelatedSession.status).toBe(200);
+    });
+
+    it('never revokes a refresh token owned by another user', async () => {
+      await seedUser();
+      await seedUser({ email: 'other.user@email.com', phone: '0909777666' });
+      const sessionA = await login();
+      const sessionB = await login('other.user@email.com');
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${sessionA.accessToken}`)
+        .send({ refreshToken: sessionB.refreshToken });
+
+      expect(res.status).toBe(200);
+      expectAccessTokenBlacklisted(sessionA.accessToken);
+
+      const otherRefreshRes = await request(app)
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: sessionB.refreshToken });
+      expect(otherRefreshRes.status).toBe(200);
+    });
+
+    it('requires a valid, non-expired access token', async () => {
+      await seedUser();
+      const session = await login();
+
+      const noToken = await request(app).post('/api/v1/auth/logout');
+      expect(noToken.status).toBe(401);
+      expect(noToken.body.error.code).toBe('UNAUTHORIZED');
+
+      const invalidToken = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', 'Bearer not-a-jwt');
+      expect(invalidToken.status).toBe(401);
+      expect(invalidToken.body.error.code).toBe('UNAUTHORIZED');
+
+      const expiredToken = jwt.sign(
+        { sub: 1, email: 'an.nguyen@email.com', role: UserRole.MEMBER, type: 'access' },
+        env.JWT_ACCESS_SECRET,
+        { algorithm: 'HS256', expiresIn: -10 },
+      );
+      const expired = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${expiredToken}`);
+      expect(expired.status).toBe(401);
+      expect(expired.body.error.code).toBe('TOKEN_EXPIRED');
+
+      const missingExpToken = jwt.sign(
+        {
+          sub: 1,
+          email: 'an.nguyen@email.com',
+          role: UserRole.MEMBER,
+          type: 'access',
+          jti: 'missing-exp',
+        },
+        env.JWT_ACCESS_SECRET,
+        { algorithm: 'HS256' },
+      );
+      const missingExp = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${missingExpToken}`);
+      expect(missingExp.status).toBe(401);
+      expect(missingExp.body.error.code).toBe('UNAUTHORIZED');
+
+      expect(redisStore.has(blacklistKey(session.accessToken))).toBe(false);
+    });
+
+    it('rejects malformed logout payloads with 400 VALIDATION_FAILED', async () => {
+      await seedUser();
+      const session = await login();
+
+      const res = await request(app)
+        .post('/api/v1/auth/logout')
+        .set('Authorization', `Bearer ${session.accessToken}`)
+        .send({ allDevices: 'yes', refreshToken: 42 });
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_FAILED');
+      expect(redisStore.has(blacklistKey(session.accessToken))).toBe(false);
+    });
+
+    it('fails closed with 500 INTERNAL_SERVER_ERROR when the Redis blacklist lookup fails', async () => {
+      await seedUser();
+      const session = await login();
+      vi.spyOn(redis, 'get').mockRejectedValueOnce(new Error('redis unavailable'));
+
+      const res = await request(app)
+        .get('/api/v1/member/profile')
+        .set('Authorization', `Bearer ${session.accessToken}`);
+
+      expect(res.status).toBe(500);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('INTERNAL_SERVER_ERROR');
+      expect(res.body.error.message).not.toContain('redis unavailable');
     });
   });
 });
