@@ -1,5 +1,6 @@
 import { Decimal } from 'decimal.js';
 import { Op, Transaction, type WhereOptions } from 'sequelize';
+import { z } from 'zod';
 import { toSafeId } from '../../database/dto.js';
 import {
   Aircraft,
@@ -28,19 +29,22 @@ import type {
   UpdateFlightStatusInput,
 } from './admin-flights.schema.js';
 
-interface CabinLayoutConfig {
-  cabinClass: string;
-  rows: [number, number];
-  columns: string[];
-  aislesAfter?: string[];
-}
-
-interface ParsedSeatMapConfig {
-  cabins?: CabinLayoutConfig[];
-  exitRows?: number[];
-  extraLegroomRows?: number[];
-  frontRows?: number[];
-}
+const seatMapConfigSchema = z.object({
+  aircraftType: z.string().optional(),
+  cabins: z
+    .array(
+      z.object({
+        cabinClass: z.string().min(1),
+        rows: z.tuple([z.number().int().positive(), z.number().int().positive()]),
+        columns: z.array(z.string().min(1)).min(1),
+        aislesAfter: z.array(z.string()).optional(),
+      }),
+    )
+    .optional(),
+  exitRows: z.array(z.number().int().positive()).optional(),
+  extraLegroomRows: z.array(z.number().int().positive()).optional(),
+  frontRows: z.array(z.number().int().positive()).optional(),
+});
 
 export interface AdminAirlineDto {
   id: number;
@@ -110,17 +114,99 @@ export interface UpdateFlightStatusResultDto {
   suggestIropsNotification: boolean;
 }
 
+interface LocalDateParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+function getLocalParts(date: Date, timeZone: string): LocalDateParts {
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(date);
+  const pick = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number(parts.find((p) => p.type === type)?.value ?? '0');
+
+  const rawHour = pick('hour');
+  return {
+    year: pick('year'),
+    month: pick('month'),
+    day: pick('day'),
+    hour: rawHour === 24 ? 0 : rawHour,
+    minute: pick('minute'),
+    second: pick('second'),
+  };
+}
+
+function toDateKey(year: number, month: number, day: number): string {
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function getLocalDateKey(date: Date, timeZone: string): string {
+  const p = getLocalParts(date, timeZone);
+  return toDateKey(p.year, p.month, p.day);
+}
+
+function getIsoWeekdayFromYmd(year: number, month: number, day: number): number {
+  const jsDay = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return jsDay === 0 ? 7 : jsDay;
+}
+
+function addOneCalendarDay(year: number, month: number, day: number): {
+  year: number;
+  month: number;
+  day: number;
+} {
+  const next = new Date(Date.UTC(year, month - 1, day + 1));
+  return {
+    year: next.getUTCFullYear(),
+    month: next.getUTCMonth() + 1,
+    day: next.getUTCDate(),
+  };
+}
+
+/**
+ * Chuyển đổi giờ địa phương (year, month, day, hour, minute, second) tại timezone sân bay sang Date UTC.
+ * An toàn với cả timezone không DST (Asia/Ho_Chi_Minh) và vùng có DST (America/New_York, Europe/London...).
+ */
+function localDateTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  timeZone: string,
+): Date {
+  const targetUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  let guess = targetUtcMs;
+
+  // Lặp 2 bước hội tụ offset chính xác qua mốc chuyển DST
+  for (let i = 0; i < 2; i += 1) {
+    const p = getLocalParts(new Date(guess), timeZone);
+    const asUtcMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const offsetMs = asUtcMs - guess;
+    guess = targetUtcMs - offsetMs;
+  }
+
+  return new Date(guess);
+}
+
 function formatLocalHHmm(date: Date, timeZone: string): string {
   try {
-    const parts = new Intl.DateTimeFormat('en-GB', {
-      timeZone,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).formatToParts(date);
-    const hour = parts.find((p) => p.type === 'hour')?.value ?? '00';
-    const minute = parts.find((p) => p.type === 'minute')?.value ?? '00';
-    return `${hour === '24' ? '00' : hour}:${minute}`;
+    const p = getLocalParts(date, timeZone);
+    return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
   } catch {
     const h = String(date.getUTCHours()).padStart(2, '0');
     const m = String(date.getUTCMinutes()).padStart(2, '0');
@@ -165,10 +251,24 @@ function generateSeatRecordsFromConfig(
   status: SeatStatus;
   version: number;
 }> {
-  const config = (rawConfig ?? {}) as ParsedSeatMapConfig;
+  const parsed = seatMapConfigSchema.safeParse(rawConfig ?? {});
+  if (!parsed.success) {
+    throw new AppError({
+      statusCode: 400,
+      code: 'VALIDATION_FAILED',
+      message: 'Cấu hình sơ đồ ghế (seatMapConfig) của tàu bay không hợp lệ.',
+      details: parsed.error.issues.map((issue) => ({
+        field: `seatMapConfig.${issue.path.join('.')}`,
+        reason: issue.message,
+      })),
+    });
+  }
+
+  const config = parsed.data;
   const exitRows = new Set(config.exitRows ?? []);
   const extraLegroomRows = new Set(config.extraLegroomRows ?? []);
   const frontRows = new Set(config.frontRows ?? []);
+  const seenSeatNumbers = new Set<string>();
   const seats: Array<{
     flightId: number;
     seatNumber: string;
@@ -182,8 +282,26 @@ function generateSeatRecordsFromConfig(
   if (Array.isArray(config.cabins) && config.cabins.length > 0) {
     for (const cabin of config.cabins) {
       const [startRow, endRow] = cabin.rows;
+      if (endRow < startRow) {
+        throw new AppError({
+          statusCode: 400,
+          code: 'VALIDATION_FAILED',
+          message: `Cấu hình hàng ghế không hợp lệ cho khoang ${cabin.cabinClass} (${startRow}..${endRow}).`,
+        });
+      }
+
       for (let row = startRow; row <= endRow; row += 1) {
         for (const col of cabin.columns) {
+          const seatNumber = `${row}${col.trim().toUpperCase()}`;
+          if (seenSeatNumbers.has(seatNumber)) {
+            throw new AppError({
+              statusCode: 400,
+              code: 'VALIDATION_FAILED',
+              message: `Cấu hình sơ đồ ghế bị trùng số ghế ${seatNumber}.`,
+            });
+          }
+          seenSeatNumbers.add(seatNumber);
+
           let seatType = SeatType.STANDARD;
           let extraFee = '0.00';
 
@@ -202,7 +320,7 @@ function generateSeatRecordsFromConfig(
 
           seats.push({
             flightId,
-            seatNumber: `${row}${col}`,
+            seatNumber,
             cabinClass: cabin.cabinClass,
             seatType,
             extraFee,
@@ -212,9 +330,15 @@ function generateSeatRecordsFromConfig(
         }
       }
     }
-  }
 
-  if (seats.length > 0) {
+    if (seats.length > seatCapacity) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_FAILED',
+        message: `Số ghế sinh từ seatMapConfig (${seats.length}) vượt quá sức chứa tàu bay (${seatCapacity}).`,
+      });
+    }
+
     return seats;
   }
 
@@ -242,46 +366,63 @@ function generateSeatRecordsFromConfig(
 function buildOccurrenceDates(
   baseDeparture: Date,
   baseArrival: Date,
+  departureTimeZone: string,
   recurrenceDays?: number[],
   recurrenceEndDate?: string | null,
-): Array<{ departureTime: Date; arrivalTime: Date }> {
+): Array<{ departureTime: Date; arrivalTime: Date; localDateKey: string }> {
   const durationMs = baseArrival.getTime() - baseDeparture.getTime();
+  const safeTz = departureTimeZone || 'Asia/Ho_Chi_Minh';
 
   if (!recurrenceDays || recurrenceDays.length === 0 || !recurrenceEndDate) {
-    return [{ departureTime: baseDeparture, arrivalTime: baseArrival }];
+    return [
+      {
+        departureTime: baseDeparture,
+        arrivalTime: baseArrival,
+        localDateKey: getLocalDateKey(baseDeparture, safeTz),
+      },
+    ];
   }
 
-  const allowedIsoDays = new Set(recurrenceDays);
-  const endParts = recurrenceEndDate.split('-').map(Number);
-  const endYear = endParts[0] ?? baseDeparture.getUTCFullYear();
-  const endMonth = (endParts[1] ?? baseDeparture.getUTCMonth() + 1) - 1;
-  const endDay = endParts[2] ?? baseDeparture.getUTCDate();
-  const endBoundaryMs = Date.UTC(endYear, endMonth, endDay, 23, 59, 59, 999);
+  const startLocal = getLocalParts(baseDeparture, safeTz);
+  const startDateKey = toDateKey(startLocal.year, startLocal.month, startLocal.day);
 
-  if (endBoundaryMs < baseDeparture.getTime()) {
+  if (recurrenceEndDate < startDateKey) {
     throw new AppError({
       statusCode: 400,
       code: 'VALIDATION_FAILED',
-      message: 'Ngày kết thúc lặp lại (recurrenceEndDate) phải lớn hơn hoặc bằng ngày khởi hành.',
-      details: [{ field: 'recurrenceEndDate', reason: 'recurrenceEndDate must be >= departureTime date' }],
+      message: 'Ngày kết thúc lặp lại (recurrenceEndDate) phải lớn hơn hoặc bằng ngày khởi hành địa phương.',
+      details: [{ field: 'recurrenceEndDate', reason: 'recurrenceEndDate must be >= local departure date' }],
     });
   }
 
-  const occurrences: Array<{ departureTime: Date; arrivalTime: Date }> = [];
-  const DAY_MS = 24 * 60 * 60 * 1000;
+  const allowedIsoDays = new Set(recurrenceDays);
+  const occurrences: Array<{ departureTime: Date; arrivalTime: Date; localDateKey: string }> = [];
   const MAX_OCCURRENCES = 180;
 
-  for (let cursorMs = baseDeparture.getTime(); cursorMs <= endBoundaryMs; cursorMs += DAY_MS) {
-    const depCandidate = new Date(cursorMs);
-    // JS getUTCDay(): 0 = Chủ nhật -> đổi sang ISO 1 = Thứ 2 .. 7 = Chủ nhật
-    const jsDay = depCandidate.getUTCDay();
-    const isoDay = jsDay === 0 ? 7 : jsDay;
+  let cur = { year: startLocal.year, month: startLocal.month, day: startLocal.day };
+  while (true) {
+    const key = toDateKey(cur.year, cur.month, cur.day);
+    if (key > recurrenceEndDate) {
+      break;
+    }
 
+    const isoDay = getIsoWeekdayFromYmd(cur.year, cur.month, cur.day);
     if (allowedIsoDays.has(isoDay)) {
+      const depCandidate = localDateTimeToUtc(
+        cur.year,
+        cur.month,
+        cur.day,
+        startLocal.hour,
+        startLocal.minute,
+        startLocal.second,
+        safeTz,
+      );
       occurrences.push({
         departureTime: depCandidate,
-        arrivalTime: new Date(cursorMs + durationMs),
+        arrivalTime: new Date(depCandidate.getTime() + durationMs),
+        localDateKey: key,
       });
+
       if (occurrences.length > MAX_OCCURRENCES) {
         throw new AppError({
           statusCode: 400,
@@ -291,6 +432,8 @@ function buildOccurrenceDates(
         });
       }
     }
+
+    cur = addOneCalendarDay(cur.year, cur.month, cur.day);
   }
 
   if (occurrences.length === 0) {
@@ -380,6 +523,16 @@ async function countAffectedTicketedPassengers(flightId: number): Promise<number
   });
 }
 
+async function bulkInsertChunked<T>(
+  items: T[],
+  chunkSize: number,
+  inserter: (chunk: T[]) => Promise<unknown>,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += chunkSize) {
+    await inserter(items.slice(i, i + chunkSize));
+  }
+}
+
 export class AdminFlightsService {
   async listAirlines(query: ListAirlinesQuery): Promise<AdminAirlineDto[]> {
     const where: WhereOptions<Airline> = {};
@@ -438,356 +591,4 @@ export class AdminFlightsService {
     }));
   }
 
-  async listFlights(query: ListAdminFlightsQuery): Promise<AdminFlightsPageDto> {
-    const where: WhereOptions<Flight> = {};
-    if (query.status) {
-      where.status = query.status;
-    }
-
-    const offset = query.page * query.size;
-
-    const { count, rows } = await Flight.findAndCountAll({
-      where,
-      distinct: true,
-      include: [
-        { model: Airline, as: 'airline', required: true },
-        { model: Aircraft, as: 'aircraft', required: true },
-        { model: Airport, as: 'departureAirport', required: true },
-        { model: Airport, as: 'arrivalAirport', required: true },
-        { model: FlightFareClass, as: 'fareClasses', required: false },
-      ],
-      order: [
-        ['departureTime', 'ASC'],
-        ['id', 'ASC'],
-      ],
-      limit: query.size,
-      offset,
-    });
-
-    const items = rows.map((flight) => mapFlightToAdminDto(flight));
-
-    // Kiểm tra có chuyến bay IROPS gần nhất (CANCELLED hoặc DELAYED >= 240p) để hiển thị banner ADM-07 -> ADM-05
-    let iropsSuggestion: AdminFlightsPageDto['iropsSuggestion'] = null;
-    const iropsFlight = await Flight.findOne({
-      where: {
-        [Op.or]: [
-          { status: FlightStatus.CANCELLED },
-          { status: FlightStatus.DELAYED, delayMinutes: { [Op.gte]: 240 } },
-        ],
-      },
-      order: [['updatedAt', 'DESC']],
-    });
-
-    if (iropsFlight) {
-      const iropsFlightId = toSafeId(iropsFlight.id);
-      const affectedPassengersCount = await countAffectedTicketedPassengers(iropsFlightId);
-      if (affectedPassengersCount > 0) {
-        iropsSuggestion = {
-          flightId: iropsFlightId,
-          flightNumber: iropsFlight.flightNumber,
-          status: iropsFlight.status,
-          delayMinutes: Number(iropsFlight.delayMinutes ?? 0),
-          affectedPassengersCount,
-        };
-      }
-    }
-
-    return {
-      iropsSuggestion,
-      items,
-      pagination: {
-        page: query.page,
-        size: query.size,
-        totalElements: count,
-        totalPages: count === 0 ? 0 : Math.ceil(count / query.size),
-      },
-    };
-  }
-
-  async createFlightSchedule(
-    input: CreateFlightScheduleInput,
-    actor: { userId: number; ipAddress?: string | null },
-  ): Promise<AdminFlightDto[]> {
-    const [airline, aircraft, depAirport, arrAirport] = await Promise.all([
-      Airline.findByPk(input.airlineId),
-      Aircraft.findByPk(input.aircraftId),
-      Airport.findByPk(input.departureAirportId),
-      Airport.findByPk(input.arrivalAirportId),
-    ]);
-
-    if (!airline) {
-      throw new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_FAILED',
-        message: 'Hãng hàng không không tồn tại.',
-        details: [{ field: 'airlineId', reason: 'Airline not found' }],
-      });
-    }
-
-    if (!aircraft) {
-      throw new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_FAILED',
-        message: 'Tàu bay không tồn tại.',
-        details: [{ field: 'aircraftId', reason: 'Aircraft not found' }],
-      });
-    }
-
-    if (toSafeId(aircraft.airlineId) !== toSafeId(airline.id)) {
-      throw new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_FAILED',
-        message: 'Tàu bay đã chọn không thuộc hãng hàng không tương ứng.',
-        details: [{ field: 'aircraftId', reason: 'Aircraft does not belong to airlineId' }],
-      });
-    }
-
-    if (!depAirport || !arrAirport) {
-      throw new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_FAILED',
-        message: 'Sân bay đi hoặc sân bay đến không tồn tại.',
-        details: [
-          {
-            field: !depAirport ? 'departureAirportId' : 'arrivalAirportId',
-            reason: 'Airport not found',
-          },
-        ],
-      });
-    }
-
-    // Ràng buộc cốt lõi BE-24: Tổng seatsCapacity của tất cả các hạng vé <= aircraft.seatCapacity
-    const totalAllocatedSeats = input.fareClassAllocations.reduce(
-      (sum, item) => sum + item.seatsCapacity,
-      0,
-    );
-    const aircraftCapacity = Number(aircraft.seatCapacity);
-
-    if (totalAllocatedSeats > aircraftCapacity) {
-      throw new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_FAILED',
-        message: `Tổng số ghế phân bổ (${totalAllocatedSeats}) vượt quá sức chứa tối đa của tàu bay ${aircraft.modelName} (${aircraftCapacity} ghế).`,
-        details: [
-          {
-            field: 'fareClassAllocations',
-            reason: `Total seatsCapacity (${totalAllocatedSeats}) exceeds aircraft.seatCapacity (${aircraftCapacity})`,
-          },
-        ],
-      });
-    }
-
-    const baseDeparture = new Date(input.departureTime);
-    const baseArrival = new Date(input.arrivalTime);
-    const occurrences = buildOccurrenceDates(
-      baseDeparture,
-      baseArrival,
-      input.recurrenceDays,
-      input.recurrenceEndDate,
-    );
-    const schedulePattern = formatSchedulePattern(input.recurrenceDays);
-    const normalizedFlightNumber = input.flightNumber.trim().toUpperCase();
-
-    const createdFlightIds = await sequelize.transaction(
-      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
-      async (t) => {
-        const ids: number[] = [];
-
-        for (const occ of occurrences) {
-          const flight = await Flight.create(
-            {
-              flightNumber: normalizedFlightNumber,
-              airlineId: toSafeId(airline.id),
-              aircraftId: toSafeId(aircraft.id),
-              departureAirportId: toSafeId(depAirport.id),
-              arrivalAirportId: toSafeId(arrAirport.id),
-              departureTerminal: input.departureTerminal ?? null,
-              arrivalTerminal: input.arrivalTerminal ?? null,
-              departureTime: occ.departureTime,
-              arrivalTime: occ.arrivalTime,
-              status: FlightStatus.ON_TIME,
-              delayMinutes: 0,
-            },
-            { transaction: t },
-          );
-
-          const flightId = toSafeId(flight.id);
-          ids.push(flightId);
-
-          const fareClassRecords = input.fareClassAllocations.map((fc, idx) => ({
-            flightId,
-            cabinClass: fc.cabinClass,
-            classCode: fc.classCode.trim().toUpperCase(),
-            fareFamilyName: fc.fareFamilyName.trim(),
-            isPopular: idx === 0,
-            baseFare: toDecimalString(fc.baseFare),
-            taxAmount: toDecimalString(fc.taxAmount),
-            surcharge: toDecimalString(fc.surcharge),
-            carryOnKg: fc.cabinClass === CabinClass.BUSINESS || fc.cabinClass === CabinClass.FIRST ? 14 : 7,
-            checkedBaggageKg:
-              fc.cabinClass === CabinClass.BUSINESS || fc.cabinClass === CabinClass.FIRST ? 40 : 20,
-            seatSelectionFree:
-              fc.cabinClass === CabinClass.BUSINESS || fc.cabinClass === CabinClass.FIRST,
-            refundable: fc.cabinClass === CabinClass.BUSINESS || fc.cabinClass === CabinClass.FIRST,
-            exchangeable: true,
-            refundFee: '300000.00',
-            exchangeFee: '360000.00',
-            seatsCapacity: fc.seatsCapacity,
-            seatsAvailable: fc.seatsCapacity,
-            version: 0,
-          }));
-
-          await FlightFareClass.bulkCreate(fareClassRecords, { transaction: t });
-
-          const seatRecords = generateSeatRecordsFromConfig(
-            flightId,
-            aircraftCapacity,
-            aircraft.seatMapConfig,
-          );
-          await SeatInventory.bulkCreate(seatRecords, { transaction: t });
-        }
-
-        await AuditLog.create(
-          {
-            userId: actor.userId,
-            action: 'CREATE_FLIGHT_SCHEDULE',
-            entityName: 'flights',
-            entityId: ids[0] ?? 0,
-            oldValues: null,
-            newValues: {
-              flightNumber: normalizedFlightNumber,
-              createdCount: ids.length,
-              flightIds: ids,
-              totalAllocatedSeats,
-              aircraftCapacity,
-            },
-            ipAddress: actor.ipAddress ?? null,
-          },
-          { transaction: t },
-        );
-
-        return ids;
-      },
-    );
-
-    const createdFlights = await Flight.findAll({
-      where: { id: { [Op.in]: createdFlightIds } },
-      include: [
-        { model: Airline, as: 'airline', required: true },
-        { model: Aircraft, as: 'aircraft', required: true },
-        { model: Airport, as: 'departureAirport', required: true },
-        { model: Airport, as: 'arrivalAirport', required: true },
-        { model: FlightFareClass, as: 'fareClasses', required: false },
-      ],
-      order: [
-        ['departureTime', 'ASC'],
-        ['id', 'ASC'],
-      ],
-    });
-
-    return createdFlights.map((f) => mapFlightToAdminDto(f, schedulePattern));
-  }
-
-  async updateFlightStatus(
-    flightId: number,
-    input: UpdateFlightStatusInput,
-    actor: { userId: number; ipAddress?: string | null },
-  ): Promise<UpdateFlightStatusResultDto> {
-    if (input.status === FlightStatus.DELAYED && (!input.delayMinutes || input.delayMinutes <= 0)) {
-      throw new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_FAILED',
-        message: 'Vui lòng nhập số phút trễ chuyến (delayMinutes > 0) khi chuyển trạng thái DELAYED.',
-        details: [{ field: 'delayMinutes', reason: 'delayMinutes must be > 0 when status is DELAYED' }],
-      });
-    }
-
-    const updated = await sequelize.transaction(
-      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
-      async (t) => {
-        const flight = await Flight.findByPk(flightId, {
-          lock: t.LOCK.UPDATE,
-          transaction: t,
-        });
-
-        if (!flight) {
-          throw new AppError({
-            statusCode: 404,
-            code: 'NOT_FOUND',
-            message: `Không tìm thấy chuyến bay với ID ${flightId}.`,
-          });
-        }
-
-        const oldValues = {
-          status: flight.status,
-          delayMinutes: Number(flight.delayMinutes ?? 0),
-          departureTime: flight.departureTime.toISOString(),
-          arrivalTime: flight.arrivalTime.toISOString(),
-        };
-
-        const effectiveDelayMinutes =
-          input.status === FlightStatus.DELAYED ? (input.delayMinutes ?? 0) : 0;
-
-        let nextDepartureTime = flight.departureTime;
-        let nextArrivalTime = flight.arrivalTime;
-
-        if (input.newDepartureTime) {
-          nextDepartureTime = new Date(input.newDepartureTime);
-        } else if (input.status === FlightStatus.DELAYED && effectiveDelayMinutes > 0) {
-          nextDepartureTime = new Date(flight.departureTime.getTime() + effectiveDelayMinutes * 60_000);
-        }
-
-        if (input.newArrivalTime) {
-          nextArrivalTime = new Date(input.newArrivalTime);
-        } else if (input.status === FlightStatus.DELAYED && effectiveDelayMinutes > 0) {
-          nextArrivalTime = new Date(flight.arrivalTime.getTime() + effectiveDelayMinutes * 60_000);
-        }
-
-        flight.status = input.status;
-        flight.delayMinutes = effectiveDelayMinutes;
-        flight.departureTime = nextDepartureTime;
-        flight.arrivalTime = nextArrivalTime;
-        await flight.save({ transaction: t });
-
-        await AuditLog.create(
-          {
-            userId: actor.userId,
-            action: 'UPDATE_FLIGHT_STATUS',
-            entityName: 'flights',
-            entityId: toSafeId(flight.id),
-            oldValues,
-            newValues: {
-              status: flight.status,
-              delayMinutes: flight.delayMinutes,
-              departureTime: flight.departureTime.toISOString(),
-              arrivalTime: flight.arrivalTime.toISOString(),
-              reason: input.reason ?? null,
-            },
-            ipAddress: actor.ipAddress ?? null,
-          },
-          { transaction: t },
-        );
-
-        return {
-          flightId: toSafeId(flight.id),
-          flightNumber: flight.flightNumber,
-          status: flight.status,
-          delayMinutes: Number(flight.delayMinutes),
-        };
-      },
-    );
-
-    const affectedTicketedPassengersCount = await countAffectedTicketedPassengers(updated.flightId);
-    const suggestIropsNotification =
-      updated.status === FlightStatus.CANCELLED ||
-      (updated.status === FlightStatus.DELAYED && updated.delayMinutes >= 240);
-
-    return {
-      ...updated,
-      affectedTicketedPassengersCount,
-      suggestIropsNotification,
-    };
-  }
-}
-
-export const adminFlightsService = new AdminFlightsService();
+  async listFlights(query: ListAdminFlightsQuery): Promise<AdminFlights
