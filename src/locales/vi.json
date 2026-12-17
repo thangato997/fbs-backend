@@ -6,7 +6,9 @@
     "invalidJson": "Dữ liệu JSON gửi lên không hợp lệ."
   },
   "auth": {
-    "logoutSuccess": "Đăng xuất thành công."
+    "logoutSuccess": "Đăng xuất thành công.",
+    "forgotPasswordSuccess": "Đã gửi liên kết đặt lại mật khẩu (hiệu lực 15 phút).",
+    "resetPasswordSuccess": "Đặt lại mật khẩu thành công."
   },
   "errors": {
     "VALIDATION_FAILED": "Dữ liệu đầu vào không hợp lệ.",
