@@ -630,11 +630,11 @@ describe('Auth & RBAC endpoints (BE-04)', () => {
       expect(csUsers.body.error.code).toBe('FORBIDDEN');
 
       // OPS_ADMIN can mutate flights (passes RBAC -> 404), but cannot access /admin/users (403)
-      const opsCreateFlight = await request(app)
+const opsCreateFlight = await request(app)
         .post('/api/v1/admin/flights')
-        .set('Authorization', `Bearer ${opsToken}`);
-      expect(opsCreateFlight.status).toBe(404);
-
+        .set('Authorization', `Bearer ${opsToken}`)
+        .send({});
+      expect(opsCreateFlight.status).toBe(400);
       const opsUsers = await request(app)
         .get('/api/v1/admin/users')
         .set('Authorization', `Bearer ${opsToken}`);
