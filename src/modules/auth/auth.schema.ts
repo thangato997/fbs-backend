@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { normalizeVietnamesePhone } from '../common/phone.js';
+
+export { normalizeVietnamesePhone };
 
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/;
 const NORMALIZED_VN_PHONE_REGEX = /^0[1-9]\d{8,9}$/;
@@ -10,14 +13,6 @@ const passwordSchema = z
     PASSWORD_REGEX,
     'Password must contain uppercase, lowercase, digit, and special character',
   );
-
-export function normalizeVietnamesePhone(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('+84')) {
-    return `0${trimmed.slice(3)}`;
-  }
-  return trimmed;
-}
 
 export const registerSchema = z.object({
   email: z.string().trim().email('Invalid email address').max(120),
