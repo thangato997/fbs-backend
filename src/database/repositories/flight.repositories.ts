@@ -20,6 +20,16 @@ export class AirlineRepository extends BaseRepository<Airline> {
   }
 }
 
+const AIRPORT_KEYWORD_ALIASES: Record<string, { codeIata: string; cityName: string }> = {
+  hcm: { codeIata: 'SGN', cityName: 'Hồ Chí Minh' },
+  tphcm: { codeIata: 'SGN', cityName: 'Hồ Chí Minh' },
+  'tp.hcm': { codeIata: 'SGN', cityName: 'Hồ Chí Minh' },
+  'tp hcm': { codeIata: 'SGN', cityName: 'Hồ Chí Minh' },
+  saigon: { codeIata: 'SGN', cityName: 'Hồ Chí Minh' },
+  'sai gon': { codeIata: 'SGN', cityName: 'Hồ Chí Minh' },
+  'sài gòn': { codeIata: 'SGN', cityName: 'Hồ Chí Minh' },
+};
+
 export class AirportRepository extends BaseRepository<Airport> {
   constructor() {
     super(Airport);
@@ -41,14 +51,24 @@ export class AirportRepository extends BaseRepository<Airport> {
     const escaped = trimmed.replace(/[\\%_]/g, '\\$&');
     const clampedLimit = Math.min(Math.max(1, Math.trunc(limit)), 50);
 
+    const orConditions: Array<Record<string, Record<symbol, string>>> = [
+      { codeIata: { [Op.like]: `${escaped.toUpperCase()}%` } },
+      { cityName: { [Op.like]: `%${escaped}%` } },
+      { airportName: { [Op.like]: `%${escaped}%` } },
+    ];
+
+    const alias = AIRPORT_KEYWORD_ALIASES[trimmed.toLowerCase()];
+    if (alias) {
+      orConditions.push(
+        { codeIata: { [Op.like]: `${alias.codeIata}%` } },
+        { cityName: { [Op.like]: `%${alias.cityName}%` } },
+      );
+    }
+
     return this.findAll({
       ...options,
       where: {
-        [Op.or]: [
-          { codeIata: { [Op.like]: `${escaped.toUpperCase()}%` } },
-          { cityName: { [Op.like]: `%${escaped}%` } },
-          { airportName: { [Op.like]: `%${escaped}%` } },
-        ],
+        [Op.or]: orConditions,
       },
       limit: clampedLimit,
       order: [['codeIata', 'ASC']],
