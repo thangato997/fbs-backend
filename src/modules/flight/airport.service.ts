@@ -1,4 +1,7 @@
 import { type Airport, airportRepository, toSafeId } from '../../database/index.js';
+import { formatTimezoneLabel } from '../common/timezone.js';
+
+export { formatTimezoneLabel };
 
 export interface AirportItem {
   id: number;
@@ -12,36 +15,19 @@ export interface AirportItem {
   isDomestic: boolean;
 }
 
-const CITY_DISPLAY_ABBREVIATIONS: Record<string, string> = {
-  'hồ chí minh': 'TP.HCM',
-  'tp. hồ chí minh': 'TP.HCM',
-  'tp hồ chí minh': 'TP.HCM',
-};
+const CITY_DISPLAY_ABBREVIATIONS = new Map<string, string>([
+  ['hồ chí minh', 'TP.HCM'],
+  ['tp. hồ chí minh', 'TP.HCM'],
+  ['tp hồ chí minh', 'TP.HCM'],
+]);
 
-function normalizeTimeZone(timeZone: string | undefined): string {
-  if (!timeZone) {
-    return 'UTC';
-  }
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date(0));
-    return timeZone;
-  } catch {
-    return 'UTC';
-  }
-}
-
-export function formatTimezoneLabel(timeZoneInput: string, referenceDate = new Date()): string {
-  const timeZone = normalizeTimeZone(timeZoneInput);
-  const rawOffset =
-    new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'shortOffset' })
-      .formatToParts(referenceDate)
-      .find((part) => part.type === 'timeZoneName')?.value ?? 'GMT';
-  return rawOffset === 'GMT' ? 'GMT+0' : rawOffset;
+function normalizeCityKey(cityName: string): string {
+  return cityName.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 export function formatAirportDisplayLabel(cityName: string, codeIata: string): string {
   const trimmedCity = cityName.trim();
-  const normalizedCity = CITY_DISPLAY_ABBREVIATIONS[trimmedCity.toLowerCase()] ?? trimmedCity;
+  const normalizedCity = CITY_DISPLAY_ABBREVIATIONS.get(normalizeCityKey(trimmedCity)) ?? trimmedCity;
   return `${normalizedCity} (${codeIata})`;
 }
 
