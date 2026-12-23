@@ -1,4 +1,11 @@
-import { Op, QueryTypes, type Transaction } from 'sequelize';
+import {
+  type Attributes,
+  literal,
+  Op,
+  QueryTypes,
+  type Transaction,
+  type WhereOptions,
+} from 'sequelize';
 import {
   Aircraft,
   Airline,
@@ -21,6 +28,30 @@ export class AirlineRepository extends BaseRepository<Airline> {
     return this.findOne({ codeIata }, options);
   }
 }
+
+interface AirportKeywordAlias {
+  codeIata: string;
+  cityName: string;
+}
+
+function normalizeAirportKeyword(keyword: string): string {
+  return keyword.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+const AIRPORT_KEYWORD_ALIASES = new Map<string, AirportKeywordAlias>([
+  ['hcm', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['tphcm', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['tp.hcm', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['tp hcm', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['tp. hcm', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['saigon', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['sai gon', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['sài gòn', { codeIata: 'SGN', cityName: 'Hồ Chí Minh' }],
+  ['da nang', { codeIata: 'DAD', cityName: 'Đà Nẵng' }],
+  ['danang', { codeIata: 'DAD', cityName: 'Đà Nẵng' }],
+  ['da lat', { codeIata: 'DLI', cityName: 'Đà Lạt' }],
+  ['dalat', { codeIata: 'DLI', cityName: 'Đà Lạt' }],
+]);
 
 export class AirportRepository extends BaseRepository<Airport> {
   constructor() {
@@ -57,24 +88,57 @@ export class AirportRepository extends BaseRepository<Airport> {
     limit = 10,
     options?: QueryOptions,
   ): Promise<Airport[]> {
-    const trimmed = keyword.trim();
-    if (trimmed.length === 0) {
+    const normalized = normalizeAirportKeyword(keyword);
+    if (normalized.length === 0) {
       return [];
     }
+    const trimmed = keyword.trim().replace(/\s+/g, ' ');
+    const upperTrimmed = trimmed.toUpperCase();
     const escaped = trimmed.replace(/[\\%_]/g, '\\$&');
+    const escapedUpper = upperTrimmed.replace(/[\\%_]/g, '\\$&');
     const clampedLimit = Math.min(Math.max(1, Math.trunc(limit)), 50);
+
+    const orConditions: WhereOptions<Attributes<Airport>>[] = [
+      { codeIata: { [Op.like]: `${escapedUpper}%` } },
+      { cityName: { [Op.like]: `%${escaped}%` } },
+      { airportName: { [Op.like]: `%${escaped}%` } },
+    ];
+
+    const alias = AIRPORT_KEYWORD_ALIASES.get(normalized);
+    if (alias) {
+      orConditions.push(
+        { codeIata: alias.codeIata },
+        { cityName: { [Op.like]: `%${alias.cityName}%` } },
+      );
+    }
+
+    const rankExpression = literal(
+      `CASE
+        WHEN UPPER(code_iata) = :exactIata OR (:aliasIata IS NOT NULL AND UPPER(code_iata) = :aliasIata) THEN 0
+        WHEN UPPER(code_iata) LIKE :prefixIata THEN 1
+        WHEN city_name LIKE :containsKeyword OR (:aliasCity IS NOT NULL AND city_name LIKE :aliasCity) THEN 2
+        WHEN airport_name LIKE :containsKeyword THEN 3
+        ELSE 4
+      END`,
+    );
 
     return this.findAll({
       ...options,
       where: {
-        [Op.or]: [
-          { codeIata: { [Op.like]: `${escaped.toUpperCase()}%` } },
-          { cityName: { [Op.like]: `%${escaped}%` } },
-          { airportName: { [Op.like]: `%${escaped}%` } },
-        ],
+        [Op.or]: orConditions,
+      },
+      replacements: {
+        exactIata: upperTrimmed,
+        prefixIata: `${escapedUpper}%`,
+        containsKeyword: `%${escaped}%`,
+        aliasIata: alias ? alias.codeIata : null,
+        aliasCity: alias ? `%${alias.cityName}%` : null,
       },
       limit: clampedLimit,
-      order: [['codeIata', 'ASC']],
+      order: [
+        [rankExpression, 'ASC'],
+        ['codeIata', 'ASC'],
+      ],
     });
   }
 }
