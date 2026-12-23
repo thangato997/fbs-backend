@@ -1,3 +1,4 @@
+import '../../src/config/i18n.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type Airport,
