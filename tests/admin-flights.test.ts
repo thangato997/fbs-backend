@@ -231,7 +231,7 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
             baseFare: 1450000,
             taxAmount: 150000,
             surcharge: 200000,
-            seatsCapacity: 170, // 20 + 170 = 190 > 184
+            seatsCapacity: 170,
           },
         ],
       });
@@ -273,12 +273,12 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
       } as unknown as Airport),
     );
     vi.spyOn(Flight, 'findAll')
-      .mockResolvedValueOnce([]) // no duplicate existing flights
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([
         {
           id: 501,
           flightNumber: 'VN 214',
-          departureTime: new Date('2026-12-21T18:00:00Z'), // 2026-12-22 01:00+07:00 (Thứ Ba)
+          departureTime: new Date('2026-12-21T18:00:00Z'),
           arrivalTime: new Date('2026-12-21T20:10:00Z'),
           status: FlightStatus.ON_TIME,
           delayMinutes: 0,
@@ -307,7 +307,6 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
     const seatBulkSpy = vi.spyOn(SeatInventory, 'bulkCreate').mockResolvedValue([] as never);
     const auditSpy = vi.spyOn(AuditLog, 'create').mockResolvedValue({} as never);
 
-    // 2026-12-22T01:00:00+07:00 là Thứ Ba (isoWeekday = 2), nhưng UTC là 2026-12-21T18:00:00Z (Thứ Hai)
     const res = await request(app)
       .post('/api/v1/admin/flights')
       .set('Authorization', `Bearer ${opsToken}`)
@@ -368,21 +367,18 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
     vi.spyOn(AuditLog, 'create').mockResolvedValue({} as never);
     vi.spyOn(BookingSegment, 'findAll').mockResolvedValue([]);
 
-    // Lần 1: delay 60 phút -> 01:00Z .. 03:00Z
     await request(app)
       .patch('/api/v1/admin/flights/10214/status')
       .set('Authorization', `Bearer ${opsToken}`)
       .send({ status: FlightStatus.DELAYED, delayMinutes: 60 });
     expect(mockFlight.departureTime.toISOString()).toBe('2026-12-20T01:00:00.000Z');
 
-    // Lần 2 (retry cùng payload): delta = 0 -> vẫn giữ 01:00Z .. 03:00Z
     await request(app)
       .patch('/api/v1/admin/flights/10214/status')
       .set('Authorization', `Bearer ${opsToken}`)
       .send({ status: FlightStatus.DELAYED, delayMinutes: 60 });
     expect(mockFlight.departureTime.toISOString()).toBe('2026-12-20T01:00:00.000Z');
 
-    // Lần 3: gửi newDepartureTime vượt qua arrivalTime cũ -> 400 VALIDATION_FAILED
     const invalidMergeRes = await request(app)
       .patch('/api/v1/admin/flights/10214/status')
       .set('Authorization', `Bearer ${opsToken}`)
@@ -393,5 +389,108 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
       });
     expect(invalidMergeRes.status).toBe(400);
     expect(invalidMergeRes.body.error.code).toBe('VALIDATION_FAILED');
+  });
+
+  it('enforces minimum flight duration > 30 minutes (rejects 30m, accepts 31m)', async () => {
+    const res30m = await request(app)
+      .post('/api/v1/admin/flights')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({
+        flightNumber: 'VN 214',
+        airlineId: 1,
+        aircraftId: 10,
+        departureAirportId: 1,
+        arrivalAirportId: 2,
+        departureTime: '2026-12-20T00:00:00Z',
+        arrivalTime: '2026-12-20T00:30:00Z',
+        fareClassAllocations: [
+          {
+            cabinClass: CabinClass.ECONOMY,
+            classCode: 'ECO_STANDARD',
+            fareFamilyName: 'Eco Standard',
+            baseFare: 1450000,
+            taxAmount: 150000,
+            surcharge: 200000,
+            seatsCapacity: 100,
+          },
+        ],
+      });
+    expect(res30m.status).toBe(400);
+    expect(res30m.body.error.code).toBe('VALIDATION_FAILED');
+
+    vi.spyOn(Airline, 'findByPk').mockResolvedValue({
+      id: 1,
+      codeIata: 'VN',
+      name: 'Vietnam Airlines',
+    } as unknown as Airline);
+    vi.spyOn(Aircraft, 'findByPk').mockResolvedValue({
+      id: 10,
+      airlineId: 1,
+      modelName: 'Airbus A321',
+      seatCapacity: 184,
+      seatMapConfig: {},
+    } as unknown as Aircraft);
+    vi.spyOn(Airport, 'findByPk').mockImplementation((id) =>
+      Promise.resolve({
+        id,
+        codeIata: id === 1 ? 'SGN' : 'HAN',
+        timezone: 'Asia/Ho_Chi_Minh',
+      } as unknown as Airport),
+    );
+    vi.spyOn(Flight, 'findAll')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: 700,
+          flightNumber: 'VN 214',
+          departureTime: new Date('2026-12-20T00:00:00Z'),
+          arrivalTime: new Date('2026-12-20T00:31:00Z'),
+          status: FlightStatus.ON_TIME,
+          delayMinutes: 0,
+          airline: { codeIata: 'VN', name: 'Vietnam Airlines' },
+          aircraft: { modelName: 'Airbus A321', seatCapacity: 184 },
+          departureAirport: { codeIata: 'SGN', timezone: 'Asia/Ho_Chi_Minh' },
+          arrivalAirport: { codeIata: 'HAN', timezone: 'Asia/Ho_Chi_Minh' },
+          fareClasses: [],
+        } as unknown as Flight,
+      ]);
+    vi.spyOn(sequelize, 'transaction').mockImplementation((async (
+      _optionsOrCb: unknown,
+      maybeCb?: (t: unknown) => Promise<unknown>,
+    ) => {
+      const cb = (typeof _optionsOrCb === 'function' ? _optionsOrCb : maybeCb) as (
+        t: unknown,
+      ) => Promise<unknown>;
+      return cb({ LOCK: { UPDATE: 'UPDATE' } });
+    }) as never);
+    vi.spyOn(Flight, 'create').mockResolvedValue({ id: 700 } as unknown as Flight);
+    vi.spyOn(FlightFareClass, 'bulkCreate').mockResolvedValue([] as never);
+    vi.spyOn(SeatInventory, 'bulkCreate').mockResolvedValue([] as never);
+    vi.spyOn(AuditLog, 'create').mockResolvedValue({} as never);
+
+    const res31m = await request(app)
+      .post('/api/v1/admin/flights')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({
+        flightNumber: 'VN 214',
+        airlineId: 1,
+        aircraftId: 10,
+        departureAirportId: 1,
+        arrivalAirportId: 2,
+        departureTime: '2026-12-20T00:00:00Z',
+        arrivalTime: '2026-12-20T00:31:00Z',
+        fareClassAllocations: [
+          {
+            cabinClass: CabinClass.ECONOMY,
+            classCode: 'ECO_STANDARD',
+            fareFamilyName: 'Eco Standard',
+            baseFare: 1450000,
+            taxAmount: 150000,
+            surcharge: 200000,
+            seatsCapacity: 100,
+          },
+        ],
+      });
+    expect(res31m.status).toBe(201);
   });
 });
