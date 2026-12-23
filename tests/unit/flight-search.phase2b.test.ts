@@ -10,7 +10,7 @@ import {
 } from '../../src/database/index.js';
 import {
   createValidatedMvpPricingConfig,
-  LOCAL_MVP_PRICING_CONFIG,
+  getDefaultMvpPricingConfig,
 } from '../../src/modules/flight/flight-pricing.config.js';
 import { flightSearchSchema } from '../../src/modules/flight/flight-search.schema.js';
 import { FlightSearchService } from '../../src/modules/flight/flight-search.service.js';
@@ -88,14 +88,14 @@ describe('FlightSearchService Phase 2B (pricing, filters, sorting, pagination)',
   });
 
   it('validates provisional MVP pricing config and rejects invalid values', () => {
-    expect(LOCAL_MVP_PRICING_CONFIG.provisionalPolicyApproved).toBe(false);
-    expect(LOCAL_MVP_PRICING_CONFIG.serviceFeeVnd).toBe('0');
-    expect(LOCAL_MVP_PRICING_CONFIG.policy.childBaseFareRatio).toBe('0.75');
-    expect(LOCAL_MVP_PRICING_CONFIG.policy.infantBaseFareRatio).toBe('0.10');
+    expect(getDefaultMvpPricingConfig.provisionalPolicyApproved).toBe(false);
+    expect(getDefaultMvpPricingConfig.serviceFeeVnd).toBe('0');
+    expect(getDefaultMvpPricingConfig.policy.childBaseFareRatio).toBe('0.75');
+    expect(getDefaultMvpPricingConfig.policy.infantBaseFareRatio).toBe('0.10');
 
     expect(() =>
       createValidatedMvpPricingConfig({
-        ...LOCAL_MVP_PRICING_CONFIG,
+        ...getDefaultMvpPricingConfig,
         serviceFeeVnd: '-1000',
       }),
     ).toThrow();
@@ -130,7 +130,7 @@ describe('FlightSearchService Phase 2B (pricing, filters, sorting, pagination)',
     });
 
     const customPricing = createValidatedMvpPricingConfig({
-      ...LOCAL_MVP_PRICING_CONFIG,
+      ...getDefaultMvpPricingConfig,
       serviceFeeVnd: '60000',
     });
 
@@ -159,7 +159,7 @@ describe('FlightSearchService Phase 2B (pricing, filters, sorting, pagination)',
 
     const enResult = await service.searchFlights(input, {
       locale: 'en',
-      pricingConfig: LOCAL_MVP_PRICING_CONFIG,
+      pricingConfig: getDefaultMvpPricingConfig,
     });
     const enCard = enResult.segmentResults[0]?.flights[0];
     expect(enCard?.durationDisplay).toBe('2h 10m');
