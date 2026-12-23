@@ -88,14 +88,15 @@ describe('FlightSearchService Phase 2B (pricing, filters, sorting, pagination)',
   });
 
   it('validates provisional MVP pricing config and rejects invalid values', () => {
-    expect(getDefaultMvpPricingConfig.provisionalPolicyApproved).toBe(false);
-    expect(getDefaultMvpPricingConfig.serviceFeeVnd).toBe('0');
-    expect(getDefaultMvpPricingConfig.policy.childBaseFareRatio).toBe('0.75');
-    expect(getDefaultMvpPricingConfig.policy.infantBaseFareRatio).toBe('0.10');
+    const defaultConfig = getDefaultMvpPricingConfig();
+    expect(defaultConfig.provisionalPolicyApproved).toBe(false);
+    expect(defaultConfig.serviceFeeVnd).toBe('0');
+    expect(defaultConfig.policy.childBaseFareRatio).toBe('0.75');
+    expect(defaultConfig.policy.infantBaseFareRatio).toBe('0.10');
 
     expect(() =>
       createValidatedMvpPricingConfig({
-        ...getDefaultMvpPricingConfig,
+        ...defaultConfig,
         serviceFeeVnd: '-1000',
       }),
     ).toThrow();
@@ -130,7 +131,7 @@ describe('FlightSearchService Phase 2B (pricing, filters, sorting, pagination)',
     });
 
     const customPricing = createValidatedMvpPricingConfig({
-      ...getDefaultMvpPricingConfig,
+      ...getDefaultMvpPricingConfig(),
       serviceFeeVnd: '60000',
     });
 
@@ -159,7 +160,7 @@ describe('FlightSearchService Phase 2B (pricing, filters, sorting, pagination)',
 
     const enResult = await service.searchFlights(input, {
       locale: 'en',
-      pricingConfig: getDefaultMvpPricingConfig,
+      pricingConfig: getDefaultMvpPricingConfig(),
     });
     const enCard = enResult.segmentResults[0]?.flights[0];
     expect(enCard?.durationDisplay).toBe('2h 10m');
