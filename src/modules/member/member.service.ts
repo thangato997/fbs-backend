@@ -22,6 +22,7 @@ import {
   userRepository,
 } from '../../database/index.js';
 import { AppError } from '../common/apiResponse.js';
+import { formatDateTimeInTimeZone } from '../common/timezone.js';
 import type {
   BookingTab,
   MemberBookingsQuery,
@@ -282,46 +283,6 @@ function toMemberProfileData(
   };
 }
 
-function normalizeTimeZone(timeZone: string | undefined): string {
-  if (!timeZone) {
-    return 'UTC';
-  }
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date(0));
-    return timeZone;
-  } catch {
-    return 'UTC';
-  }
-}
-
-function formatDeparture(
-  date: Date,
-  timeZoneInput: string | undefined,
-): { departureLocal: string; departureDateLabel: string; timezoneLabel: string } {
-  const timeZone = normalizeTimeZone(timeZoneInput);
-  const dateParts = new Intl.DateTimeFormat('en-GB', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
-  const part = (type: Intl.DateTimeFormatPartTypes): string =>
-    dateParts.find((candidate) => candidate.type === type)?.value ?? '';
-  const rawOffset =
-    new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'shortOffset' })
-      .formatToParts(date)
-      .find((candidate) => candidate.type === 'timeZoneName')?.value ?? 'GMT';
-  const timezoneLabel = rawOffset === 'GMT' ? 'GMT+0' : rawOffset;
-  return {
-    departureLocal: `${part('hour')}:${part('minute')}`,
-    departureDateLabel: `${part('day')}/${part('month')}/${part('year')}`,
-    timezoneLabel,
-  };
-}
-
 function formatFlightNumber(flightNumber: string, airlineCode: string | undefined): string {
   const trimmed = flightNumber.trim();
   if (!airlineCode) {
@@ -375,7 +336,7 @@ export function toMemberBookingItem(
     parsedDeparture && !Number.isNaN(parsedDeparture.getTime())
       ? parsedDeparture
       : new Date(booking.createdAt);
-  const departureFields = formatDeparture(departureDate, departureAirport?.timezone);
+  const departureFields = formatDateTimeInTimeZone(departureDate, departureAirport?.timezone);
   const routeCodes: string[] = [];
   for (const segment of segments) {
     const segmentDeparture = segment.flight?.departureAirport?.codeIata;
