@@ -10,10 +10,6 @@ export interface FareComponentsInput {
   baseFare: string | number | Decimal;
   taxAmount: string | number | Decimal;
   surcharge: string | number | Decimal;
-  /**
-   * Explicit platform markup / service fee per adult.
-   * Must be provided by the caller (never silently defaulted).
-   */
   serviceFee: string | number | Decimal;
 }
 
@@ -97,9 +93,9 @@ function roundVnd(value: Decimal, roundingMode: Decimal.Rounding): number {
 
 function computePassengerAllIn(params: {
   baseFare: Decimal;
-  taxAmount: Decimal;
-  surcharge: Decimal;
-  serviceFee: Decimal;
+  taxAmount: number;
+  surcharge: number;
+  serviceFee: number;
   baseFareRatio: Decimal;
   applicability: FeeApplicability;
   roundingMode: Decimal.Rounding;
@@ -114,23 +110,19 @@ function computePassengerAllIn(params: {
     roundingMode,
   } = params;
 
-  let total = baseFare.mul(baseFareRatio);
+  let total = roundVnd(baseFare.mul(baseFareRatio), roundingMode);
   if (applicability.tax) {
-    total = total.plus(taxAmount);
+    total += taxAmount;
   }
   if (applicability.surcharge) {
-    total = total.plus(surcharge);
+    total += surcharge;
   }
   if (applicability.serviceFee) {
-    total = total.plus(serviceFee);
+    total += serviceFee;
   }
-  return roundVnd(total, roundingMode);
+  return total;
 }
 
-/**
- * Pure, DB/HTTP-independent VND all-in fare calculator for BE-07 (search) and BE-09 (reprice).
- * Callers must pass explicit `serviceFee` and `policy` (no hidden defaults or invented rules).
- */
 export function calculateAllInFare(params: {
   passengers: PassengerCounts;
   fareComponents: FareComponentsInput;
@@ -154,18 +146,15 @@ export function calculateAllInFare(params: {
   const surcharge = roundVnd(surchargeDec, roundingMode);
   const serviceFee = roundVnd(serviceFeeDec, roundingMode);
 
-  const totalAllInPerAdult = roundVnd(
-    baseFareDec.plus(taxDec).plus(surchargeDec).plus(serviceFeeDec),
-    roundingMode,
-  );
+  const totalAllInPerAdult = baseFare + taxAmount + surcharge + serviceFee;
 
   const totalAllInPerChild =
     passengers.child > 0
       ? computePassengerAllIn({
           baseFare: baseFareDec,
-          taxAmount: taxDec,
-          surcharge: surchargeDec,
-          serviceFee: serviceFeeDec,
+          taxAmount,
+          surcharge,
+          serviceFee,
           baseFareRatio: childRatio,
           applicability: policy.childFeeApplicability,
           roundingMode,
@@ -176,9 +165,9 @@ export function calculateAllInFare(params: {
     passengers.infant > 0
       ? computePassengerAllIn({
           baseFare: baseFareDec,
-          taxAmount: taxDec,
-          surcharge: surchargeDec,
-          serviceFee: serviceFeeDec,
+          taxAmount,
+          surcharge,
+          serviceFee,
           baseFareRatio: infantRatio,
           applicability: policy.infantFeeApplicability,
           roundingMode,
