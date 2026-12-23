@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createValidatedMvpPricingConfig,
   loadMvpPricingConfigFromEnv,
-  LOCAL_MVP_PRICING_CONFIG,
+  getDefaultMvpPricingConfig,
   PROVISIONAL_MVP_PRICING_POLICY,
 } from '../../src/modules/flight/flight-pricing.config.js';
 
@@ -74,12 +74,12 @@ describe('flight-pricing.config', () => {
     }
   });
 
-  it('fails fast on LOCAL_MVP_PRICING_CONFIG access when FLIGHT_MVP_SERVICE_FEE_VND is missing and resolves when set', () => {
+  it('fails fast on getDefaultMvpPricingConfig access when FLIGHT_MVP_SERVICE_FEE_VND is missing and resolves when set', () => {
     vi.stubEnv('FLIGHT_MVP_SERVICE_FEE_VND', '');
-    expect(() => LOCAL_MVP_PRICING_CONFIG.serviceFeeVnd).toThrow();
+    expect(() => getDefaultMvpPricingConfig.serviceFeeVnd).toThrow();
 
     vi.stubEnv('FLIGHT_MVP_SERVICE_FEE_VND', ' 45000 ');
-    expect(LOCAL_MVP_PRICING_CONFIG.provisionalPolicyApproved).toBe(false);
-    expect(LOCAL_MVP_PRICING_CONFIG.serviceFeeVnd).toBe('45000');
+    expect(getDefaultMvpPricingConfig.provisionalPolicyApproved).toBe(false);
+    expect(getDefaultMvpPricingConfig.serviceFeeVnd).toBe('45000');
   });
 });
