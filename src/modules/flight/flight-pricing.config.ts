@@ -118,7 +118,7 @@ export function loadMvpPricingConfigFromEnv(
 ): MvpFlightPricingConfig {
   return createValidatedMvpPricingConfig({
     provisionalPolicyApproved: false,
-    serviceFeeVnd: rawEnv.FLIGHT_MVP_SERVICE_FEE_VND ?? env.FLIGHT_MVP_SERVICE_FEE_VND,
+    serviceFeeVnd: rawEnv.FLIGHT_MVP_SERVICE_FEE_VND as string,
     policy: PROVISIONAL_MVP_PRICING_POLICY,
   });
 }
