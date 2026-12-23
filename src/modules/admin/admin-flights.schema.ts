@@ -2,19 +2,21 @@ import { z } from 'zod';
 import { FlightStatus } from '../../database/models/Flight.model.js';
 import { CabinClass } from '../../database/models/FlightFareClass.model.js';
 
+const MIN_FLIGHT_DURATION_MS = 30 * 60 * 1000;
+
 export function isValidCalendarDate(dateStr: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-    return false;
-  }
-  const [y, m, d] = dateStr.split('-').map(Number);
-  if (!y || !m || !d || m < 1 || m > 12 || d < 1 || d > 31) {
-    return false;
-  }
-  const candidate = new Date(Date.UTC(y, m - 1, d));
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+
+  const dt = new Date(Date.UTC(year, month - 1, day));
   return (
-    candidate.getUTCFullYear() === y &&
-    candidate.getUTCMonth() === m - 1 &&
-    candidate.getUTCDate() === d
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
   );
 }
 
@@ -60,9 +62,7 @@ export const createFlightScheduleSchema = z
     recurrenceDays: z.array(z.number().int().min(1).max(7)).max(7).optional(),
     recurrenceEndDate: z
       .string()
-      .refine(isValidCalendarDate, {
-        message: 'recurrenceEndDate phải là ngày hợp lệ theo định dạng YYYY-MM-DD.',
-      })
+      .refine(isValidCalendarDate, 'recurrenceEndDate phải là ngày hợp lệ (YYYY-MM-DD)')
       .nullable()
       .optional(),
     fareClassAllocations: z.array(fareClassAllocationSchema).min(1),
@@ -78,11 +78,15 @@ export const createFlightScheduleSchema = z
 
     const depMs = Date.parse(data.departureTime);
     const arrMs = Date.parse(data.arrivalTime);
-    if (!Number.isFinite(depMs) || !Number.isFinite(arrMs) || arrMs <= depMs) {
+    if (
+      !Number.isFinite(depMs) ||
+      !Number.isFinite(arrMs) ||
+      arrMs - depMs <= MIN_FLIGHT_DURATION_MS
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['arrivalTime'],
-        message: 'Thời gian hạ cánh phải sau thời gian khởi hành.',
+        message: 'Thời gian hạ cánh phải sau thời gian khởi hành hơn 30 phút.',
       });
     }
 
@@ -94,14 +98,13 @@ export const createFlightScheduleSchema = z
       });
     }
 
-    // Kiểm tra trùng classCode sau khi normalize
     const seenClassCodes = new Set<string>();
-    data.fareClassAllocations.forEach((item, index) => {
-      const normalized = item.classCode.trim().toUpperCase();
+    data.fareClassAllocations.forEach((alloc, idx) => {
+      const normalized = alloc.classCode.trim().toUpperCase();
       if (seenClassCodes.has(normalized)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ['fareClassAllocations', index, 'classCode'],
+          path: ['fareClassAllocations', idx, 'classCode'],
           message: `Mã hạng vé "${normalized}" bị trùng lặp trong cùng chuyến bay.`,
         });
       }
@@ -122,14 +125,31 @@ export const updateFlightStatusSchema = z
     reason: z.string().trim().max(500).nullable().optional(),
   })
   .superRefine((data, ctx) => {
-    if (data.newDepartureTime && data.newArrivalTime) {
-      if (Date.parse(data.newArrivalTime) <= Date.parse(data.newDepartureTime)) {
+    const hasNewDep = typeof data.newDepartureTime === 'string';
+    const hasNewArr = typeof data.newArrivalTime === 'string';
+
+    if (hasNewDep && hasNewArr) {
+      const newDepMs = Date.parse(data.newDepartureTime!);
+      const newArrMs = Date.parse(data.newArrivalTime!);
+      if (
+        !Number.isFinite(newDepMs) ||
+        !Number.isFinite(newArrMs) ||
+        newArrMs - newDepMs <= MIN_FLIGHT_DURATION_MS
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['newArrivalTime'],
-          message: 'Giờ hạ cánh mới phải sau giờ khởi hành mới.',
+          message: 'Giờ hạ cánh mới phải sau giờ khởi hành mới hơn 30 phút.',
         });
       }
+    }
+
+    if (data.status === FlightStatus.DELAYED && (!data.delayMinutes || data.delayMinutes <= 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['delayMinutes'],
+        message: 'Vui lòng nhập số phút trễ chuyến (delayMinutes > 0) khi chuyển trạng thái DELAYED.',
+      });
     }
   });
 
