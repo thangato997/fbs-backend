@@ -10,7 +10,7 @@ import {
 } from '../../database/index.js';
 import { AppError, type ErrorDetail, type PageMeta } from '../common/apiResponse.js';
 import {
-  LOCAL_MVP_PRICING_CONFIG,
+  getDefaultMvpPricingConfig,
   type MvpFlightPricingConfig,
 } from './flight-pricing.config.js';
 import { calculateAllInFare } from './flight-pricing.helper.js';
@@ -44,7 +44,6 @@ export interface EligibleFlightCandidate {
   flightId: number;
   flightNumber: string;
   status: FlightStatus;
-  delayMinutes: number;
   isInternational: boolean;
   airlineCode: string;
   airlineName: string;
@@ -248,7 +247,6 @@ function mapEligibleFlight(params: {
     flightId: toSafeId(flight.id),
     flightNumber: flight.flightNumber,
     status: flight.status,
-    delayMinutes: flight.delayMinutes ?? 0,
     isInternational,
     airlineCode: airline.codeIata,
     airlineName: airline.name,
@@ -308,13 +306,19 @@ export class FlightSearchService {
       if (!airportByCode.has(segment.origin)) {
         missingDetails.push({
           field: `segments.${index}.origin`,
-          reason: `Unknown origin airport code: ${segment.origin}`,
+          reason:
+            locale === 'en'
+              ? `Unknown origin airport code: ${segment.origin}`
+              : `Mã sân bay đi không tồn tại: ${segment.origin}`,
         });
       }
       if (!airportByCode.has(segment.destination)) {
         missingDetails.push({
           field: `segments.${index}.destination`,
-          reason: `Unknown destination airport code: ${segment.destination}`,
+          reason:
+            locale === 'en'
+              ? `Unknown destination airport code: ${segment.destination}`
+              : `Mã sân bay đến không tồn tại: ${segment.destination}`,
         });
       }
     });
@@ -327,32 +331,21 @@ export class FlightSearchService {
       });
     }
 
-    const results: SegmentCandidateResult[] = [];
-
-    for (let segmentIndex = 0; segmentIndex < input.segments.length; segmentIndex++) {
-      const segment = input.segments[segmentIndex];
-      if (!segment) {
-        continue;
-      }
-
-      const depAirport = airportByCode.get(segment.origin);
-      const arrAirport = airportByCode.get(segment.destination);
-      if (!depAirport || !arrAirport) {
-        continue;
-      }
-
+    // Validate BR-04 cutoff for all segments before issuing DB queries
+    const preparedSegments = input.segments.map((segment, segmentIndex) => {
+      const depAirport = airportByCode.get(segment.origin)!;
+      const arrAirport = airportByCode.get(segment.destination)!;
       const isInternational = isInternationalRoute(
         depAirport.countryCode,
         arrAirport.countryCode,
       );
       const cutoffHours = getCutoffHours(isInternational);
+      const cutoffMs = cutoffHours * MS_PER_HOUR;
       const { startUtc, endUtcExclusive } = getUtcBoundsForLocalDate(
         segment.departDate,
         depAirport.timezone,
       );
 
-      // If the entire requested local departure date is already inside the cutoff window, reject (BR-04).
-      const cutoffMs = cutoffHours * MS_PER_HOUR;
       if (endUtcExclusive.getTime() - nowUtc.getTime() <= cutoffMs) {
         throw new AppError({
           statusCode: 400,
@@ -360,51 +353,74 @@ export class FlightSearchService {
           details: [
             {
               field: `segments.${segmentIndex}.departDate`,
-              reason: `Departure date ${segment.departDate} is within the ${cutoffHours}h sales cutoff (BR-04)`,
+              reason:
+                locale === 'en'
+                  ? `Departure date ${segment.departDate} is within the ${cutoffHours}h sales cutoff (BR-04)`
+                  : `Ngày khởi hành ${segment.departDate} nằm trong thời gian ngừng bán ${cutoffHours} giờ trước giờ bay (BR-04)`,
             },
           ],
         });
       }
 
-      const flights = await flightRepository.searchDirectFlights({
-        departureAirportId: toSafeId(depAirport.id),
-        arrivalAirportId: toSafeId(arrAirport.id),
-        departureStartUtc: startUtc,
-        departureEndUtcExclusive: endUtcExclusive,
-        cabinClass: input.cabinClass,
-        minSeatsAvailable: requiredSeats,
-      });
+      const effectiveStartUtc = new Date(
+        Math.max(startUtc.getTime(), nowUtc.getTime() + cutoffMs),
+      );
 
-      const candidates: EligibleFlightCandidate[] = [];
-      for (const flight of flights) {
-        const depTime = new Date(flight.departureTime);
-        if (!meetsSalesCutoff(depTime, nowUtc, isInternational)) {
-          continue;
-        }
-        const mapped = mapEligibleFlight({
-          flight,
-          depAirport,
-          arrAirport,
-          isInternational,
-          requiredSeats,
-          input,
-          locale,
-        });
-        if (mapped) {
-          candidates.push(mapped);
-        }
-      }
-
-      results.push({
+      return {
         segmentIndex,
-        origin: segment.origin,
-        destination: segment.destination,
-        departDate: segment.departDate,
+        segment,
+        depAirport,
+        arrAirport,
         isInternational,
         cutoffHours,
-        candidates,
-      });
-    }
+        effectiveStartUtc,
+        endUtcExclusive,
+      };
+    });
+
+    // Execute segment queries in parallel (optimizes ROUND_TRIP latency)
+    const results = await Promise.all(
+      preparedSegments.map(async (prep) => {
+        const flights = await flightRepository.searchDirectFlights({
+          departureAirportId: toSafeId(prep.depAirport.id),
+          arrivalAirportId: toSafeId(prep.arrAirport.id),
+          departureStartUtc: prep.effectiveStartUtc,
+          departureEndUtcExclusive: prep.endUtcExclusive,
+          cabinClass: input.cabinClass,
+          minSeatsAvailable: requiredSeats,
+        });
+
+        const candidates: EligibleFlightCandidate[] = [];
+        for (const flight of flights) {
+          const depTime = new Date(flight.departureTime);
+          if (!meetsSalesCutoff(depTime, nowUtc, prep.isInternational)) {
+            continue;
+          }
+          const mapped = mapEligibleFlight({
+            flight,
+            depAirport: prep.depAirport,
+            arrAirport: prep.arrAirport,
+            isInternational: prep.isInternational,
+            requiredSeats,
+            input,
+            locale,
+          });
+          if (mapped) {
+            candidates.push(mapped);
+          }
+        }
+
+        return {
+          segmentIndex: prep.segmentIndex,
+          origin: prep.segment.origin,
+          destination: prep.segment.destination,
+          departDate: prep.segment.departDate,
+          isInternational: prep.isInternational,
+          cutoffHours: prep.cutoffHours,
+          candidates,
+        };
+      }),
+    );
 
     return results;
   }
@@ -414,7 +430,7 @@ export class FlightSearchService {
     options: SearchFlightsOptions = {},
   ): Promise<FlightSearchDataDto> {
     const locale = options.locale ?? 'vi';
-    const pricingConfig = options.pricingConfig ?? LOCAL_MVP_PRICING_CONFIG;
+    const pricingConfig = options.pricingConfig ?? getDefaultMvpPricingConfig();
 
     const segmentCandidates = await this.findEligibleSegmentCandidates(input, {
       locale,
@@ -508,6 +524,9 @@ function buildFareHighlights(
   fc: FlightFareClass,
   locale: SupportedLocale,
 ): FareHighlightItemDto[] {
+  const refundFee = toVndNumber(fc.refundFee);
+  const exchangeFee = toVndNumber(fc.exchangeFee);
+
   if (locale === 'en') {
     return [
       { included: fc.carryOnKg > 0, text: `Carry-on ${fc.carryOnKg}kg` },
@@ -520,11 +539,19 @@ function buildFareHighlights(
       },
       {
         included: fc.refundable,
-        text: fc.refundable ? 'Refundable with fee' : 'Non-refundable',
+        text: fc.refundable
+          ? refundFee === 0
+            ? 'Free refund'
+            : 'Refundable with fee'
+          : 'Non-refundable',
       },
       {
         included: fc.exchangeable,
-        text: fc.exchangeable ? 'Flight change allowed' : 'No flight changes',
+        text: fc.exchangeable
+          ? exchangeFee === 0
+            ? 'Free flight change'
+            : 'Flight change allowed'
+          : 'No flight changes',
       },
     ];
   }
@@ -540,11 +567,19 @@ function buildFareHighlights(
     },
     {
       included: fc.refundable,
-      text: fc.refundable ? 'Được hoàn vé (có phí)' : 'Không hoàn vé',
+      text: fc.refundable
+        ? refundFee === 0
+          ? 'Hoàn vé miễn phí'
+          : 'Được hoàn vé (có phí)'
+        : 'Không hoàn vé',
     },
     {
       included: fc.exchangeable,
-      text: fc.exchangeable ? 'Được đổi lịch bay' : 'Không hỗ trợ đổi lịch',
+      text: fc.exchangeable
+        ? exchangeFee === 0
+          ? 'Đổi lịch bay miễn phí'
+          : 'Được đổi lịch bay'
+        : 'Không hỗ trợ đổi lịch',
     },
   ];
 }
