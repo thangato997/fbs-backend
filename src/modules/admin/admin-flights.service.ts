@@ -48,6 +48,9 @@ const seatMapConfigSchema = z.object({
   frontRows: z.array(z.number().int().positive()).optional(),
 });
 
+const MIN_FLIGHT_DURATION_MS = 30 * 60 * 1000;
+const IROPS_SUGGESTION_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 export interface AdminAirlineDto {
   id: number;
   codeIata: string;
@@ -531,9 +534,7 @@ async function countAffectedTicketedPassengers(flightId: number): Promise<number
         as: 'booking',
         required: true,
         where: {
-          status: {
-            [Op.in]: [BookingStatus.TICKETED, BookingStatus.SCHEDULE_CHANGED],
-          },
+          status: BookingStatus.TICKETED,
         },
         attributes: ['id'],
       },
@@ -636,27 +637,31 @@ export class AdminFlightsService {
     const items = rows.map((flight) => mapFlightToAdminDto(flight));
 
     let iropsSuggestion: AdminFlightsPageDto['iropsSuggestion'] = null;
-    const iropsFlight = await Flight.findOne({
+    const iropsCutoff = new Date(Date.now() - IROPS_SUGGESTION_WINDOW_MS);
+    const iropsCandidates = await Flight.findAll({
       where: {
+        updatedAt: { [Op.gte]: iropsCutoff },
         [Op.or]: [
           { status: FlightStatus.CANCELLED },
           { status: FlightStatus.DELAYED, delayMinutes: { [Op.gte]: 240 } },
         ],
       },
       order: [['updatedAt', 'DESC']],
+      limit: 10,
     });
 
-    if (iropsFlight) {
-      const iropsFlightId = toSafeId(iropsFlight.id);
-      const affectedPassengersCount = await countAffectedTicketedPassengers(iropsFlightId);
+    for (const candidate of iropsCandidates) {
+      const candidateFlightId = toSafeId(candidate.id);
+      const affectedPassengersCount = await countAffectedTicketedPassengers(candidateFlightId);
       if (affectedPassengersCount > 0) {
         iropsSuggestion = {
-          flightId: iropsFlightId,
-          flightNumber: iropsFlight.flightNumber,
-          status: iropsFlight.status,
-          delayMinutes: Number(iropsFlight.delayMinutes ?? 0),
+          flightId: candidateFlightId,
+          flightNumber: candidate.flightNumber,
+          status: candidate.status,
+          delayMinutes: Number(candidate.delayMinutes ?? 0),
           affectedPassengersCount,
         };
+        break;
       }
     }
 
@@ -969,15 +974,15 @@ export class AdminFlightsService {
           nextArrivalTime = new Date(flight.arrivalTime.getTime() + deltaMinutes * 60_000);
         }
 
-        if (nextArrivalTime.getTime() <= nextDepartureTime.getTime()) {
+        if (nextArrivalTime.getTime() - nextDepartureTime.getTime() <= MIN_FLIGHT_DURATION_MS) {
           throw new AppError({
             statusCode: 400,
             code: 'VALIDATION_FAILED',
-            message: 'Thời gian hạ cánh sau khi cập nhật phải lớn hơn thời gian khởi hành.',
+            message: 'Thời gian hạ cánh sau khi cập nhật phải lớn hơn thời gian khởi hành hơn 30 phút.',
             details: [
               {
                 field: 'newArrivalTime',
-                reason: 'arrivalTime must be strictly greater than departureTime',
+                reason: 'arrivalTime must be more than 30 minutes after departureTime',
               },
             ],
           });
