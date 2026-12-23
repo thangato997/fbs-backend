@@ -1,3 +1,4 @@
+import i18next from 'i18next';
 import { toSafeId, toVndNumber } from '../../database/dto.js';
 import {
   type Airport,
@@ -306,19 +307,16 @@ export class FlightSearchService {
       if (!airportByCode.has(segment.origin)) {
         missingDetails.push({
           field: `segments.${index}.origin`,
-          reason:
-            locale === 'en'
-              ? `Unknown origin airport code: ${segment.origin}`
-              : `Mã sân bay đi không tồn tại: ${segment.origin}`,
+          reason: i18next.t('flight.errors.unknownOrigin', { lng: locale, code: segment.origin }),
         });
       }
       if (!airportByCode.has(segment.destination)) {
         missingDetails.push({
           field: `segments.${index}.destination`,
-          reason:
-            locale === 'en'
-              ? `Unknown destination airport code: ${segment.destination}`
-              : `Mã sân bay đến không tồn tại: ${segment.destination}`,
+          reason: i18next.t('flight.errors.unknownDestination', {
+            lng: locale,
+            code: segment.destination,
+          }),
         });
       }
     });
@@ -331,7 +329,6 @@ export class FlightSearchService {
       });
     }
 
-    // Validate BR-04 cutoff for all segments before issuing DB queries
     const preparedSegments = input.segments.map((segment, segmentIndex) => {
       const depAirport = airportByCode.get(segment.origin)!;
       const arrAirport = airportByCode.get(segment.destination)!;
@@ -353,10 +350,11 @@ export class FlightSearchService {
           details: [
             {
               field: `segments.${segmentIndex}.departDate`,
-              reason:
-                locale === 'en'
-                  ? `Departure date ${segment.departDate} is within the ${cutoffHours}h sales cutoff (BR-04)`
-                  : `Ngày khởi hành ${segment.departDate} nằm trong thời gian ngừng bán ${cutoffHours} giờ trước giờ bay (BR-04)`,
+              reason: i18next.t('flight.errors.cutoffViolated', {
+                lng: locale,
+                date: segment.departDate,
+                hours: cutoffHours,
+              }),
             },
           ],
         });
@@ -378,7 +376,6 @@ export class FlightSearchService {
       };
     });
 
-    // Execute segment queries in parallel (optimizes ROUND_TRIP latency)
     const results = await Promise.all(
       preparedSegments.map(async (prep) => {
         const flights = await flightRepository.searchDirectFlights({
@@ -517,7 +514,7 @@ export class FlightSearchService {
 function formatDurationDisplay(totalMinutes: number, locale: SupportedLocale): string {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
-  return locale === 'en' ? `${hours}h ${minutes}m` : `${hours}g ${minutes}p`;
+  return i18next.t('flight.durationDisplay', { lng: locale, hours, minutes });
 }
 
 function buildFareHighlights(
@@ -527,59 +524,36 @@ function buildFareHighlights(
   const refundFee = toVndNumber(fc.refundFee);
   const exchangeFee = toVndNumber(fc.exchangeFee);
 
-  if (locale === 'en') {
-    return [
-      { included: fc.carryOnKg > 0, text: `Carry-on ${fc.carryOnKg}kg` },
-      {
-        included: fc.checkedBaggageKg > 0,
-        text:
-          fc.checkedBaggageKg > 0
-            ? `Checked baggage ${fc.checkedBaggageKg}kg`
-            : 'No checked baggage',
-      },
-      {
-        included: fc.refundable,
-        text: fc.refundable
-          ? refundFee === 0
-            ? 'Free refund'
-            : 'Refundable with fee'
-          : 'Non-refundable',
-      },
-      {
-        included: fc.exchangeable,
-        text: fc.exchangeable
-          ? exchangeFee === 0
-            ? 'Free flight change'
-            : 'Flight change allowed'
-          : 'No flight changes',
-      },
-    ];
-  }
-
   return [
-    { included: fc.carryOnKg > 0, text: `Hành lý xách tay ${fc.carryOnKg}kg` },
+    {
+      included: fc.carryOnKg > 0,
+      text: i18next.t('flight.highlights.carryOn', { lng: locale, kg: fc.carryOnKg }),
+    },
     {
       included: fc.checkedBaggageKg > 0,
       text:
         fc.checkedBaggageKg > 0
-          ? `Hành lý ký gửi ${fc.checkedBaggageKg}kg`
-          : 'Không gồm hành lý ký gửi',
+          ? i18next.t('flight.highlights.checkedBaggageIncluded', {
+              lng: locale,
+              kg: fc.checkedBaggageKg,
+            })
+          : i18next.t('flight.highlights.checkedBaggageNone', { lng: locale }),
     },
     {
       included: fc.refundable,
       text: fc.refundable
         ? refundFee === 0
-          ? 'Hoàn vé miễn phí'
-          : 'Được hoàn vé (có phí)'
-        : 'Không hoàn vé',
+          ? i18next.t('flight.highlights.refundableFree', { lng: locale })
+          : i18next.t('flight.highlights.refundableWithFee', { lng: locale })
+        : i18next.t('flight.highlights.nonRefundable', { lng: locale }),
     },
     {
       included: fc.exchangeable,
       text: fc.exchangeable
         ? exchangeFee === 0
-          ? 'Đổi lịch bay miễn phí'
-          : 'Được đổi lịch bay'
-        : 'Không hỗ trợ đổi lịch',
+          ? i18next.t('flight.highlights.exchangeableFree', { lng: locale })
+          : i18next.t('flight.highlights.exchangeable', { lng: locale })
+        : i18next.t('flight.highlights.nonExchangeable', { lng: locale }),
     },
   ];
 }
@@ -657,7 +631,7 @@ function buildItineraryCard(params: {
     totalDurationMinutes: candidate.durationMinutes,
     durationDisplay: formatDurationDisplay(candidate.durationMinutes, locale),
     stopsCount: 0,
-    stopSummaryText: locale === 'en' ? 'Direct' : 'Bay thẳng',
+    stopSummaryText: i18next.t('flight.stopDirect', { lng: locale }),
     layovers: [],
     lowestAllInPrice,
     currency: 'VND',
