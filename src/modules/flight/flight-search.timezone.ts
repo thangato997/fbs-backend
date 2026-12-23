@@ -1,3 +1,4 @@
+import { formatTimezoneLabel as formatSharedTimezoneLabel } from '../common/timezone.js';
 import type { DepartureTimeSlot } from './flight-search.schema.js';
 
 export type SupportedLocale = 'vi' | 'en';
@@ -9,9 +10,9 @@ export interface LocalDateTimeParts {
   hour: number;
   minute: number;
   second: number;
-  weekday: number; // 0 = Sunday .. 6 = Saturday
+  weekday: number;
   offsetMinutes: number;
-  dateKey: string; // YYYY-MM-DD
+  dateKey: string;
 }
 
 export interface AirportEndpointInput {
@@ -122,16 +123,26 @@ export function formatTimezoneLabel(offsetMinutes: number): string {
 
 function localMidnightToUtc(year: number, month: number, day: number, timeZone: string): Date {
   const targetAsUtcMs = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
-  const firstGuess = getLocalDateTimeParts(new Date(targetAsUtcMs), timeZone);
-  const candidateMs = targetAsUtcMs - firstGuess.offsetMinutes * 60_000;
-  const refined = getLocalDateTimeParts(new Date(candidateMs), timeZone);
-  return new Date(targetAsUtcMs - refined.offsetMinutes * 60_000);
+  let candidateMs = targetAsUtcMs;
+
+  for (let i = 0; i < 3; i += 1) {
+    const actual = getLocalDateTimeParts(new Date(candidateMs), timeZone);
+    const actualAsUtcMs = Date.UTC(
+      actual.year,
+      actual.month - 1,
+      actual.day,
+      actual.hour,
+      actual.minute,
+      actual.second,
+    );
+    const diffMs = targetAsUtcMs - actualAsUtcMs;
+    if (diffMs === 0) break;
+    candidateMs += diffMs;
+  }
+
+  return new Date(candidateMs);
 }
 
-/**
- * Converts a local calendar date (YYYY-MM-DD) in an airport's IANA timezone
- * into a half-open UTC interval `[startUtc, endUtcExclusive)`.
- */
 export function getUtcBoundsForLocalDate(
   localDate: string,
   timeZone: string,
@@ -153,9 +164,6 @@ export function getUtcBoundsForLocalDate(
   return { startUtc, endUtcExclusive };
 }
 
-/**
- * Computes calendar day offset between arrival local date and departure local date.
- */
 export function computeDayOffset(
   departureUtc: Date,
   departureTimeZone: string,
@@ -213,7 +221,7 @@ export function formatAirportEndpointInfo(params: {
     utcDateTime: utcDate.toISOString(),
     displayTime,
     displayDate,
-    timezoneLabel: formatTimezoneLabel(local.offsetMinutes),
+    timezoneLabel: formatSharedTimezoneLabel(airport.timezone, utcDate),
     dayOffset,
   };
 }
