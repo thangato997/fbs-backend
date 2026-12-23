@@ -14,7 +14,7 @@ import { adminRouter } from './modules/admin/index.js';
 import { authRouter } from './modules/auth/index.js';
 import { bookingRouter } from './modules/booking/index.js';
 import { commonRouter } from './modules/common/common.routes.js';
-import { flightRouter } from './modules/flight/index.js';
+import { airportRouter, flightRouter } from './modules/flight/index.js';
 import { memberRouter } from './modules/member/index.js';
 import { paymentRouter } from './modules/payment/index.js';
 
@@ -47,6 +47,7 @@ export function createApp(): Express {
     requireRoles(UserRole.MEMBER, UserRole.CS_STAFF, UserRole.OPS_ADMIN, UserRole.SUPER_ADMIN),
     memberRouter,
   );
+  apiV1.use('/public/airports', airportRouter);
   apiV1.use('/public/flights', flightRouter);
   apiV1.use('/public/bookings', bookingRouter);
   apiV1.use('/payments', paymentRouter);
