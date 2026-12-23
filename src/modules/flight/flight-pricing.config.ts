@@ -1,5 +1,6 @@
 import { Decimal } from 'decimal.js';
 import { z } from 'zod';
+import { env } from '../../config/env.js';
 import type { FarePricingPolicy } from './flight-pricing.helper.js';
 
 /**
@@ -7,7 +8,7 @@ import type { FarePricingPolicy } from './flight-pricing.helper.js';
  * - ADT: 100% baseFare + tax + surcharge + serviceFee
  * - CHD: 75% baseFare + tax + surcharge + serviceFee
  * - INF: 10% baseFare only (no tax, surcharge, or serviceFee)
- * - serviceFee: explicit value from FLIGHT_MVP_SERVICE_FEE_VND (no implicit fallback)
+ * - serviceFee: explicit value from env.FLIGHT_MVP_SERVICE_FEE_VND
  */
 const STRICT_NON_NEGATIVE_DECIMAL_PATTERN = /^\d+(?:\.\d+)?$/;
 
@@ -75,7 +76,7 @@ const feeApplicabilitySchema = z.object({
 });
 
 export const mvpPricingConfigSchema = z.object({
-  provisionalPolicyApproved: z.literal(false),
+  provisionalPolicyApproved: z.boolean(),
   serviceFeeVnd: serviceFeeVndSchema,
   policy: z.object({
     childBaseFareRatio: ratioSchema,
@@ -86,7 +87,7 @@ export const mvpPricingConfigSchema = z.object({
 });
 
 export interface MvpFlightPricingConfig {
-  provisionalPolicyApproved: false;
+  provisionalPolicyApproved: boolean;
   serviceFeeVnd: string | number;
   policy: FarePricingPolicy;
 }
@@ -117,29 +118,15 @@ export function loadMvpPricingConfigFromEnv(
 ): MvpFlightPricingConfig {
   return createValidatedMvpPricingConfig({
     provisionalPolicyApproved: false,
-    serviceFeeVnd: rawEnv.FLIGHT_MVP_SERVICE_FEE_VND as string,
+    serviceFeeVnd: rawEnv.FLIGHT_MVP_SERVICE_FEE_VND ?? env.FLIGHT_MVP_SERVICE_FEE_VND,
     policy: PROVISIONAL_MVP_PRICING_POLICY,
   });
 }
 
-/**
- * Lazy proxy to env-backed MVP pricing config so importing modules does not fail
- * before FLIGHT_MVP_SERVICE_FEE_VND is provided, while any runtime read without
- * an explicit FLIGHT_MVP_SERVICE_FEE_VND fails fast with ZodError.
- */
-export const LOCAL_MVP_PRICING_CONFIG: MvpFlightPricingConfig = new Proxy(
-  {} as MvpFlightPricingConfig,
-  {
-    get(_target, prop, receiver) {
-      const resolved = loadMvpPricingConfigFromEnv(process.env);
-      return Reflect.get(resolved, prop, receiver);
-    },
-    ownKeys() {
-      return ['provisionalPolicyApproved', 'serviceFeeVnd', 'policy'];
-    },
-    getOwnPropertyDescriptor(_target, prop) {
-      const resolved = loadMvpPricingConfigFromEnv(process.env);
-      return Object.getOwnPropertyDescriptor(resolved, prop);
-    },
-  },
-);
+export function getDefaultMvpPricingConfig(): MvpFlightPricingConfig {
+  return createValidatedMvpPricingConfig({
+    provisionalPolicyApproved: false,
+    serviceFeeVnd: env.FLIGHT_MVP_SERVICE_FEE_VND,
+    policy: PROVISIONAL_MVP_PRICING_POLICY,
+  });
+}
