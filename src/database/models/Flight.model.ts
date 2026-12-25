@@ -33,6 +33,8 @@ export class Flight extends Model<InferAttributes<Flight>, InferCreationAttribut
   declare arrivalTerminal: CreationOptional<string | null>;
   declare departureTime: Date;
   declare arrivalTime: Date;
+  declare serviceDate: string;
+  declare schedulePattern: CreationOptional<string>;
   declare status: CreationOptional<FlightStatus>;
   declare delayMinutes: CreationOptional<number>;
   declare createdAt: CreationOptional<Date>;
@@ -60,6 +62,13 @@ export function initFlightModel(sequelize: Sequelize): typeof Flight {
       arrivalTerminal: { type: DataTypes.STRING(10), allowNull: true, field: 'arrival_terminal' },
       departureTime: { type: DataTypes.DATE(3), allowNull: false, field: 'departure_time' },
       arrivalTime: { type: DataTypes.DATE(3), allowNull: false, field: 'arrival_time' },
+      serviceDate: { type: DataTypes.CHAR(10), allowNull: false, field: 'service_date' },
+      schedulePattern: {
+        type: DataTypes.STRING(40),
+        allowNull: false,
+        defaultValue: 'Chuyến lẻ',
+        field: 'schedule_pattern',
+      },
       status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: FlightStatus.ON_TIME },
       delayMinutes: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'delay_minutes' },
       createdAt: { type: DataTypes.DATE(3), allowNull: false, field: 'created_at' },

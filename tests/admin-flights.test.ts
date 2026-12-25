@@ -1,4 +1,5 @@
 import request from 'supertest';
+import { UniqueConstraintError } from 'sequelize';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import {
@@ -336,6 +337,10 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
     expect(flightCreateSpy).toHaveBeenCalledTimes(1);
+    expect(flightCreateSpy.mock.calls[0]?.[0]).toMatchObject({
+      serviceDate: '2026-12-22',
+      schedulePattern: 'T3',
+    });
     expect(fareBulkSpy).toHaveBeenCalledTimes(1);
     expect(seatBulkSpy).toHaveBeenCalledTimes(1);
     expect(seatBulkSpy.mock.calls[0]?.[0]).toHaveLength(184);
@@ -492,5 +497,154 @@ describe('BE-24: Admin Flight Schedule & Catalog APIs (ADM-07)', () => {
         ],
       });
     expect(res31m.status).toBe(201);
+  });
+
+  it('GET /api/v1/admin/flights returns persisted schedulePattern from DB', async () => {
+    vi.spyOn(Flight, 'findAndCountAll').mockResolvedValue({
+      count: 1,
+      rows: [
+        {
+          id: 900,
+          flightNumber: 'VN 300',
+          schedulePattern: 'T2–CN',
+          departureTime: new Date('2026-12-21T00:00:00Z'),
+          arrivalTime: new Date('2026-12-21T02:10:00Z'),
+          status: FlightStatus.ON_TIME,
+          delayMinutes: 0,
+          airline: { codeIata: 'VN', name: 'Vietnam Airlines' },
+          aircraft: { modelName: 'Airbus A321', seatCapacity: 184 },
+          departureAirport: { codeIata: 'SGN', timezone: 'Asia/Ho_Chi_Minh' },
+          arrivalAirport: { codeIata: 'HAN', timezone: 'Asia/Ho_Chi_Minh' },
+          fareClasses: [],
+        } as unknown as Flight,
+      ],
+    } as never);
+    vi.spyOn(Flight, 'findAll').mockResolvedValue([]);
+
+    const res = await request(app)
+      .get('/api/v1/admin/flights?page=0&size=20')
+      .set('Authorization', `Bearer ${opsToken}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.items[0].schedulePattern).toBe('T2–CN');
+  });
+
+  it('rejects invalid seatMapConfig.cabinClass with 400 VALIDATION_FAILED', async () => {
+    vi.spyOn(Airline, 'findByPk').mockResolvedValue({
+      id: 1,
+      codeIata: 'VN',
+      name: 'Vietnam Airlines',
+    } as unknown as Airline);
+    vi.spyOn(Aircraft, 'findByPk').mockResolvedValue({
+      id: 10,
+      airlineId: 1,
+      modelName: 'Airbus A321',
+      seatCapacity: 184,
+      seatMapConfig: {
+        cabins: [{ cabinClass: 'ECONOMY_EXTRA', rows: [1, 1], columns: ['A'] }],
+      },
+    } as unknown as Aircraft);
+    vi.spyOn(Airport, 'findByPk').mockImplementation((id) =>
+      Promise.resolve({
+        id,
+        codeIata: id === 1 ? 'SGN' : 'HAN',
+        timezone: 'Asia/Ho_Chi_Minh',
+      } as unknown as Airport),
+    );
+
+    const res = await request(app)
+      .post('/api/v1/admin/flights')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({
+        flightNumber: 'VN 500',
+        airlineId: 1,
+        aircraftId: 10,
+        departureAirportId: 1,
+        arrivalAirportId: 2,
+        departureTime: '2026-12-20T00:00:00Z',
+        arrivalTime: '2026-12-20T02:10:00Z',
+        fareClassAllocations: [
+          {
+            cabinClass: CabinClass.ECONOMY,
+            classCode: 'ECO_STANDARD',
+            fareFamilyName: 'Eco Standard',
+            baseFare: 1450000,
+            taxAmount: 150000,
+            surcharge: 200000,
+            seatsCapacity: 100,
+          },
+        ],
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('VALIDATION_FAILED');
+    expect(
+      res.body.error.details.some((detail: { field: string }) =>
+        detail.field.includes('seatMapConfig.cabins.0.cabinClass'),
+      ),
+    ).toBe(true);
+  });
+
+  it('maps DB unique constraint on flight_number + service_date to 400 VALIDATION_FAILED', async () => {
+    vi.spyOn(Airline, 'findByPk').mockResolvedValue({
+      id: 1,
+      codeIata: 'VN',
+      name: 'Vietnam Airlines',
+    } as unknown as Airline);
+    vi.spyOn(Aircraft, 'findByPk').mockResolvedValue({
+      id: 10,
+      airlineId: 1,
+      modelName: 'Airbus A321',
+      seatCapacity: 184,
+      seatMapConfig: {},
+    } as unknown as Aircraft);
+    vi.spyOn(Airport, 'findByPk').mockImplementation((id) =>
+      Promise.resolve({
+        id,
+        codeIata: id === 1 ? 'SGN' : 'HAN',
+        timezone: 'Asia/Ho_Chi_Minh',
+      } as unknown as Airport),
+    );
+    vi.spyOn(Flight, 'findAll').mockResolvedValueOnce([]);
+    vi.spyOn(sequelize, 'transaction').mockImplementation((async (
+      _optionsOrCb: unknown,
+      maybeCb?: (t: unknown) => Promise<unknown>,
+    ) => {
+      const cb = (typeof _optionsOrCb === 'function' ? _optionsOrCb : maybeCb) as (
+        t: unknown,
+      ) => Promise<unknown>;
+      return cb({ LOCK: { UPDATE: 'UPDATE' } });
+    }) as never);
+    vi.spyOn(Flight, 'create').mockRejectedValueOnce(
+      new UniqueConstraintError({ fields: { flightNumber: 'VN 600' } }),
+    );
+
+    const res = await request(app)
+      .post('/api/v1/admin/flights')
+      .set('Authorization', `Bearer ${opsToken}`)
+      .send({
+        flightNumber: 'VN 600',
+        airlineId: 1,
+        aircraftId: 10,
+        departureAirportId: 1,
+        arrivalAirportId: 2,
+        departureTime: '2026-12-20T00:00:00Z',
+        arrivalTime: '2026-12-20T02:10:00Z',
+        fareClassAllocations: [
+          {
+            cabinClass: CabinClass.ECONOMY,
+            classCode: 'ECO_STANDARD',
+            fareFamilyName: 'Eco Standard',
+            baseFare: 1450000,
+            taxAmount: 150000,
+            surcharge: 200000,
+            seatsCapacity: 100,
+          },
+        ],
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('VALIDATION_FAILED');
+    expect(res.body.error.details[0].field).toBe('flightNumber');
   });
 });

@@ -150,6 +150,9 @@ module.exports = {
             arrival_terminal: 'T1',
             departure_time: depDate,
             arrival_time: arrDate,
+            // Các slot đều 00:00–13:00 UTC nên ngày UTC trùng ngày giờ địa phương (+07/+08).
+            service_date: depDate.toISOString().slice(0, 10),
+            schedule_pattern: 'Chuyến lẻ',
             status: 'ON_TIME',
             delay_minutes: 0,
             _baseFare: Math.round((route.basePrice * slot.priceFactor) / 10000) * 10000,

@@ -1,5 +1,5 @@
 import { Decimal } from 'decimal.js';
-import { Op, Transaction, type WhereOptions } from 'sequelize';
+import { Op, Transaction, UniqueConstraintError, type WhereOptions } from 'sequelize';
 import { z } from 'zod';
 import { toSafeId } from '../../database/dto.js';
 import {
@@ -34,7 +34,7 @@ const seatMapConfigSchema = z.object({
   cabins: z
     .array(
       z.object({
-        cabinClass: z.string().min(1),
+        cabinClass: z.nativeEnum(CabinClass),
         rows: z
           .tuple([z.number().int().positive(), z.number().int().positive()])
           .refine(([start, end]) => end >= start, 'Cabin end row must be >= start row'),
@@ -188,7 +188,28 @@ function addLocalCalendarDays(
   };
 }
 
-function zonedLocalToUtcDate(
+function getOffsetMsAt(instantMs: number, timeZone: string): number {
+  const local = getLocalParts(new Date(instantMs), timeZone);
+  const localAsUtcMs = Date.UTC(
+    local.year,
+    local.month - 1,
+    local.day,
+    local.hour,
+    local.minute,
+    local.second,
+  );
+  return localAsUtcMs - Math.floor(instantMs / 1000) * 1000;
+}
+
+/**
+ * Resolve a local wall-clock time in `timeZone` to a UTC instant.
+ *
+ * DST policy (explicit):
+ * - Ambiguous wall time (fall back, occurs twice): choose the earlier UTC instant.
+ * - Nonexistent wall time (spring forward gap): normalize to the first valid local
+ *   time after the gap (equivalent to "compatible" DST disambiguation).
+ */
+export function zonedLocalToUtcDate(
   year: number,
   month: number,
   day: number,
@@ -198,9 +219,50 @@ function zonedLocalToUtcDate(
   timeZone: string,
 ): Date {
   const targetAsUtcMs = Date.UTC(year, month - 1, day, hour, minute, second);
-  let candidateMs = targetAsUtcMs;
 
-  for (let i = 0; i < 3; i += 1) {
+  // Thu thập các offset khả dĩ quanh thời điểm đích (bao gồm trước/sau chuyển DST).
+  const candidateOffsets = new Set<number>();
+  for (const hourDelta of [-48, -24, -12, -6, -3, 0, 3, 6, 12, 24, 48]) {
+    candidateOffsets.add(getOffsetMsAt(targetAsUtcMs + hourDelta * 3_600_000, timeZone));
+  }
+
+  const exactCandidates: number[] = [];
+  let firstAfterGap: { localAsUtcMs: number; candidateMs: number } | null = null;
+
+  for (const offsetMs of candidateOffsets) {
+    const candidateMs = targetAsUtcMs - offsetMs;
+    const actual = getLocalParts(new Date(candidateMs), timeZone);
+    const localAsUtcMs = Date.UTC(
+      actual.year,
+      actual.month - 1,
+      actual.day,
+      actual.hour,
+      actual.minute,
+      actual.second,
+    );
+
+    if (localAsUtcMs === targetAsUtcMs) {
+      exactCandidates.push(candidateMs);
+    } else if (localAsUtcMs > targetAsUtcMs) {
+      // Giờ địa phương không tồn tại do DST gap: chọn mốc hợp lệ sớm nhất sau gap.
+      if (!firstAfterGap || localAsUtcMs < firstAfterGap.localAsUtcMs) {
+        firstAfterGap = { localAsUtcMs, candidateMs };
+      }
+    }
+  }
+
+  if (exactCandidates.length > 0) {
+    // Giờ trùng do fall back: chọn instant UTC sớm hơn (lần xuất hiện đầu tiên).
+    return new Date(Math.min(...exactCandidates));
+  }
+
+  if (firstAfterGap) {
+    return new Date(firstAfterGap.candidateMs);
+  }
+
+  // Fallback fixed-point cho dữ liệu timezone bất thường.
+  let candidateMs = targetAsUtcMs;
+  for (let i = 0; i < 4; i += 1) {
     const actual = getLocalParts(new Date(candidateMs), timeZone);
     const actualAsUtcMs = Date.UTC(
       actual.year,
@@ -251,19 +313,19 @@ function toDecimalString(amount: number): string {
   return new Decimal(amount).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
 }
 
-function generateSeatRecordsFromConfig(
-  flightId: number,
-  seatCapacity: number,
-  rawConfig: Record<string, unknown> | null | undefined,
-): Array<{
-  flightId: number;
+type SeatTemplate = {
   seatNumber: string;
-  cabinClass: string;
+  cabinClass: CabinClass;
   seatType: SeatType;
   extraFee: string;
   status: SeatStatus;
   version: number;
-}> {
+};
+
+function buildSeatTemplateFromConfig(
+  seatCapacity: number,
+  rawConfig: Record<string, unknown> | null | undefined,
+): SeatTemplate[] {
   const parsed = seatMapConfigSchema.safeParse(rawConfig ?? {});
   if (!parsed.success) {
     throw new AppError({
@@ -282,15 +344,7 @@ function generateSeatRecordsFromConfig(
   const extraLegroomRows = new Set(config.extraLegroomRows ?? []);
   const frontRows = new Set(config.frontRows ?? []);
   const seenSeatNumbers = new Set<string>();
-  const seats: Array<{
-    flightId: number;
-    seatNumber: string;
-    cabinClass: string;
-    seatType: SeatType;
-    extraFee: string;
-    status: SeatStatus;
-    version: number;
-  }> = [];
+  const seats: SeatTemplate[] = [];
 
   if (Array.isArray(config.cabins) && config.cabins.length > 0) {
     for (const cabin of config.cabins) {
@@ -325,7 +379,6 @@ function generateSeatRecordsFromConfig(
           }
 
           seats.push({
-            flightId,
             seatNumber,
             cabinClass: cabin.cabinClass,
             seatType,
@@ -362,7 +415,6 @@ function generateSeatRecordsFromConfig(
     for (const col of cols) {
       if (seats.length >= seatCapacity) break;
       seats.push({
-        flightId,
         seatNumber: `${row}${col}`,
         cabinClass: CabinClass.ECONOMY,
         seatType: row <= 3 ? SeatType.FRONT : SeatType.STANDARD,
@@ -376,7 +428,7 @@ function generateSeatRecordsFromConfig(
   return seats;
 }
 
-function buildOccurrenceDates(
+export function buildOccurrenceDates(
   baseDeparture: Date,
   baseArrival: Date,
   timeZone: string,
@@ -415,7 +467,7 @@ function buildOccurrenceDates(
   const MAX_OCCURRENCES = 180;
 
   let dayOffset = 0;
-  while (dayOffset <= 366) {
+  while (true) {
     const cal = addLocalCalendarDays(baseLocal.year, baseLocal.month, baseLocal.day, dayOffset);
     if (cal.dateStr > recurrenceEndDate) {
       break;
@@ -477,7 +529,7 @@ async function bulkInsertInChunks<T extends Record<string, unknown>>(
   }
 }
 
-function mapFlightToAdminDto(flight: Flight, schedulePattern = 'Chuyến lẻ'): AdminFlightDto {
+function mapFlightToAdminDto(flight: Flight): AdminFlightDto {
   const airline = flight.airline;
   const aircraft = flight.aircraft;
   const depAirport = flight.departureAirport;
@@ -515,7 +567,7 @@ function mapFlightToAdminDto(flight: Flight, schedulePattern = 'Chuyến lẻ'):
     ),
     departureTimeUtc: flight.departureTime.toISOString(),
     arrivalTimeUtc: flight.arrivalTime.toISOString(),
-    schedulePattern,
+    schedulePattern: flight.schedulePattern ?? 'Chuyến lẻ',
     aircraftModel: aircraft?.modelName ?? '',
     seatCapacity: Number(aircraft?.seatCapacity ?? 0),
     status: flight.status,
@@ -760,32 +812,28 @@ export class AdminFlightsService {
       input.recurrenceEndDate,
     );
 
-    generateSeatRecordsFromConfig(0, aircraftCapacity, aircraft.seatMapConfig);
+    const seatTemplates = buildSeatTemplateFromConfig(aircraftCapacity, aircraft.seatMapConfig);
 
     const schedulePattern = formatSchedulePattern(input.recurrenceDays);
     const normalizedFlightNumber = input.flightNumber.trim().toUpperCase();
 
-    const createdFlightIds = await sequelize.transaction(
+    const createInTransaction: () => Promise<number[]> = () =>
+      sequelize.transaction(
       { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
       async (t) => {
         const requestedLocalDates = new Set(occurrences.map((o) => o.localDate));
-        const minDepMs = occurrences[0]!.departureTime.getTime() - 24 * 60 * 60 * 1000;
-        const maxDepMs =
-          occurrences[occurrences.length - 1]!.departureTime.getTime() + 24 * 60 * 60 * 1000;
 
         const existingFlights = await Flight.findAll({
           where: {
             flightNumber: normalizedFlightNumber,
-            departureTime: {
-              [Op.between]: [new Date(minDepMs), new Date(maxDepMs)],
-            },
+            serviceDate: { [Op.in]: Array.from(requestedLocalDates) },
           },
-          attributes: ['id', 'departureTime'],
+          attributes: ['id', 'serviceDate'],
           transaction: t,
         });
 
         const duplicateDates = existingFlights
-          .map((ef) => getLocalParts(ef.departureTime, depTimeZone).dateStr)
+          .map((ef) => ef.serviceDate)
           .filter((d) => requestedLocalDates.has(d));
 
         if (duplicateDates.length > 0) {
@@ -817,6 +865,8 @@ export class AdminFlightsService {
               arrivalTerminal: input.arrivalTerminal ?? null,
               departureTime: occ.departureTime,
               arrivalTime: occ.arrivalTime,
+              serviceDate: occ.localDate,
+              schedulePattern,
               status: FlightStatus.ON_TIME,
               delayMinutes: 0,
             },
@@ -858,12 +908,12 @@ export class AdminFlightsService {
             });
           }
 
-          const seats = generateSeatRecordsFromConfig(
-            flightId,
-            aircraftCapacity,
-            aircraft.seatMapConfig,
+          allSeatRecords.push(
+            ...seatTemplates.map((seat) => ({
+              ...seat,
+              flightId,
+            })),
           );
-          allSeatRecords.push(...seats);
         }
 
         await bulkInsertInChunks(allFareClassRecords, 500, (chunk) =>
@@ -896,6 +946,21 @@ export class AdminFlightsService {
       },
     );
 
+    let createdFlightIds: number[];
+    try {
+      createdFlightIds = await createInTransaction();
+    } catch (error) {
+      if (error instanceof UniqueConstraintError) {
+        throw new AppError({
+          statusCode: 400,
+          code: 'VALIDATION_FAILED',
+          message: `Số hiệu chuyến bay ${normalizedFlightNumber} đã tồn tại trong ngày khởi hành.`,
+          details: [{ field: 'flightNumber', reason: 'Duplicate flightNumber for serviceDate' }],
+        });
+      }
+      throw error;
+    }
+
     const createdFlights = await Flight.findAll({
       where: { id: { [Op.in]: createdFlightIds } },
       include: [
@@ -911,7 +976,7 @@ export class AdminFlightsService {
       ],
     });
 
-    return createdFlights.map((f) => mapFlightToAdminDto(f, schedulePattern));
+    return createdFlights.map((f) => mapFlightToAdminDto(f));
   }
 
   async updateFlightStatus(
