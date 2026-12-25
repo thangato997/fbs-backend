@@ -10,8 +10,10 @@ import {
   Aircraft,
   Airline,
   Airport,
+  type CabinClass,
   Flight,
   FlightFareClass,
+  FlightStatus,
   SeatInventory,
   SeatStatus,
 } from '../models/index.js';
@@ -58,6 +60,27 @@ export class AirportRepository extends BaseRepository<Airport> {
 
   async findByCodeIata(codeIata: string, options?: QueryOptions): Promise<Airport | null> {
     return this.findOne({ codeIata }, options);
+  }
+
+  async findByCodesIata(codesIata: string[], options?: QueryOptions): Promise<Airport[]> {
+    const normalized = Array.from(
+      new Set(
+        codesIata
+          .map((code) => code.trim().toUpperCase())
+          .filter((code) => /^[A-Z]{3}$/.test(code)),
+      ),
+    ).slice(0, 10);
+
+    if (normalized.length === 0) {
+      return [];
+    }
+
+    return this.findAll({
+      ...options,
+      where: {
+        codeIata: { [Op.in]: normalized },
+      },
+    });
   }
 
   async searchByKeyword(
@@ -126,9 +149,76 @@ export class AircraftRepository extends BaseRepository<Aircraft> {
   }
 }
 
+export interface SearchDirectFlightsParams {
+  departureAirportId: number;
+  arrivalAirportId: number;
+  departureStartUtc: Date;
+  departureEndUtcExclusive: Date;
+  cabinClass: CabinClass;
+  minSeatsAvailable: number;
+  statuses?: FlightStatus[];
+}
+
 export class FlightRepository extends BaseRepository<Flight> {
   constructor() {
     super(Flight);
+  }
+
+  async searchDirectFlights(
+    params: SearchDirectFlightsParams,
+    options?: QueryOptions,
+  ): Promise<Flight[]> {
+    if (!Number.isInteger(params.minSeatsAvailable) || params.minSeatsAvailable < 1) {
+      throw new RangeError(
+        `minSeatsAvailable must be a positive integer, got: ${params.minSeatsAvailable}`,
+      );
+    }
+
+    const eligibleStatuses =
+      params.statuses && params.statuses.length > 0
+        ? params.statuses
+        : [FlightStatus.ON_TIME, FlightStatus.DELAYED];
+
+    return this.findAll({
+      ...options,
+      where: {
+        departureAirportId: params.departureAirportId,
+        arrivalAirportId: params.arrivalAirportId,
+        departureTime: {
+          [Op.gte]: params.departureStartUtc,
+          [Op.lt]: params.departureEndUtcExclusive,
+        },
+        status: { [Op.in]: eligibleStatuses },
+      },
+      include: [
+        {
+          model: Airline,
+          as: 'airline',
+          attributes: ['id', 'codeIata', 'name', 'logoUrl'],
+          where: { isActive: true },
+          required: true,
+        },
+        {
+          model: Aircraft,
+          as: 'aircraft',
+          attributes: ['id', 'modelName'],
+          required: true,
+        },
+        {
+          model: FlightFareClass,
+          as: 'fareClasses',
+          where: {
+            cabinClass: params.cabinClass,
+            seatsAvailable: { [Op.gte]: params.minSeatsAvailable },
+          },
+          required: true,
+        },
+      ],
+      order: [
+        ['departureTime', 'ASC'],
+        [{ model: FlightFareClass, as: 'fareClasses' }, 'baseFare', 'ASC'],
+      ],
+    });
   }
 
   async findWithDetails(id: number, options?: QueryOptions): Promise<Flight | null> {

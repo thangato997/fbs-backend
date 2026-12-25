@@ -10,6 +10,26 @@
     "forgotPasswordSuccess": "Password reset link sent (valid for 15 minutes).",
     "resetPasswordSuccess": "Password reset successfully."
   },
+  "flight": {
+    "durationDisplay": "{{hours}}h {{minutes}}m",
+    "stopDirect": "Direct",
+    "highlights": {
+      "carryOn": "Carry-on {{kg}}kg",
+      "checkedBaggageIncluded": "Checked baggage {{kg}}kg",
+      "checkedBaggageNone": "No checked baggage",
+      "refundableFree": "Free refund",
+      "refundableWithFee": "Refundable with fee",
+      "nonRefundable": "Non-refundable",
+      "exchangeableFree": "Free flight change",
+      "exchangeable": "Flight change allowed",
+      "nonExchangeable": "No flight changes"
+    },
+    "errors": {
+      "unknownOrigin": "Unknown origin airport code: {{code}}",
+      "unknownDestination": "Unknown destination airport code: {{code}}",
+      "cutoffViolated": "Departure date {{date}} is within the {{hours}}h sales cutoff (BR-04)"
+    }
+  },
   "member": {
     "bookingStatus": {
       "DRAFT": "Draft",

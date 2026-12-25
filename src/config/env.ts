@@ -7,6 +7,7 @@ const DEV_DEFAULT_ENCRYPTION_KEY =
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const DEV_DEFAULT_JWT_ACCESS_SECRET = 'dev-fbs-jwt-access-secret-change-in-production-32chars';
 const DEV_DEFAULT_JWT_REFRESH_SECRET = 'dev-fbs-jwt-refresh-secret-change-in-production-32chars';
+const NON_NEGATIVE_DECIMAL_PATTERN = /^\d+(?:\.\d+)?$/;
 
 const envSchema = z
   .object({
@@ -40,6 +41,14 @@ const envSchema = z
     JWT_ACCESS_EXPIRES_IN: z.coerce.number().int().min(60).default(3600),
     JWT_REFRESH_EXPIRES_IN: z.coerce.number().int().min(300).default(604800),
     BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(10),
+    FLIGHT_MVP_SERVICE_FEE_VND: z
+      .string()
+      .trim()
+      .regex(
+        NON_NEGATIVE_DECIMAL_PATTERN,
+        'FLIGHT_MVP_SERVICE_FEE_VND must be a valid non-negative decimal string',
+      )
+      .optional(),
   })
   .superRefine((val, ctx) => {
     if (val.NODE_ENV === 'production') {
@@ -78,8 +87,19 @@ const envSchema = z
           message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET',
         });
       }
+      if (val.FLIGHT_MVP_SERVICE_FEE_VND === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['FLIGHT_MVP_SERVICE_FEE_VND'],
+          message: 'Production must set an explicit non-negative FLIGHT_MVP_SERVICE_FEE_VND',
+        });
+      }
     }
-  });
+  })
+  .transform((val) => ({
+    ...val,
+    FLIGHT_MVP_SERVICE_FEE_VND: val.FLIGHT_MVP_SERVICE_FEE_VND ?? '0',
+  }));
 
 export type Env = z.infer<typeof envSchema>;
 
