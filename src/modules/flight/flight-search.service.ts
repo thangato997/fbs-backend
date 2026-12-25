@@ -1,4 +1,4 @@
-import i18next from 'i18next';
+import { i18next } from '../../config/i18n.js';
 import { toSafeId, toVndNumber } from '../../database/dto.js';
 import {
   type Airport,

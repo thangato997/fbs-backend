@@ -110,17 +110,6 @@ export function formatIsoOffset(offsetMinutes: number): string {
   return `${sign}${pad2(hours)}:${pad2(minutes)}`;
 }
 
-export function formatTimezoneLabel(offsetMinutes: number): string {
-  if (offsetMinutes === 0) {
-    return 'GMT+0';
-  }
-  const sign = offsetMinutes > 0 ? '+' : '-';
-  const abs = Math.abs(offsetMinutes);
-  const hours = Math.floor(abs / 60);
-  const minutes = abs % 60;
-  return minutes === 0 ? `GMT${sign}${hours}` : `GMT${sign}${hours}:${pad2(minutes)}`;
-}
-
 function localMidnightToUtc(year: number, month: number, day: number, timeZone: string): Date {
   const targetAsUtcMs = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
   let candidateMs = targetAsUtcMs;

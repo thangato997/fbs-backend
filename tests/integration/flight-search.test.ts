@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.js';
+import { parseEnv } from '../../src/config/env.js';
 import {
   type Airport,
   airportRepository,
@@ -97,9 +98,33 @@ describe('POST /api/v1/public/flights/search', () => {
     vi.unstubAllEnvs();
   });
 
-  it('validates startup pricing config once at composition and fails fast on invalid env', () => {
-    vi.stubEnv('FLIGHT_MVP_SERVICE_FEE_VND', '-1');
-    expect(() => createApp()).toThrow();
+  it('validates startup pricing config via parseEnv and createApp options (fail-fast)', () => {
+    const devBase: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'test' };
+    delete devBase.FLIGHT_MVP_SERVICE_FEE_VND;
+    expect(parseEnv(devBase).FLIGHT_MVP_SERVICE_FEE_VND).toBe('0');
+
+    expect(() => parseEnv({ ...devBase, FLIGHT_MVP_SERVICE_FEE_VND: '-1' })).toThrow();
+    expect(() => parseEnv({ ...devBase, FLIGHT_MVP_SERVICE_FEE_VND: '' })).toThrow();
+
+    const prodBase = {
+      NODE_ENV: 'production',
+      ENCRYPTION_KEY: 'a'.repeat(64),
+      DB_PASSWORD: 'strong-prod-password',
+      JWT_ACCESS_SECRET: 'prod-access-secret-value-at-least-32-chars',
+      JWT_REFRESH_SECRET: 'prod-refresh-secret-value-at-least-32-chars',
+    };
+    expect(() => parseEnv(prodBase)).toThrow(/FLIGHT_MVP_SERVICE_FEE_VND/);
+    expect(parseEnv({ ...prodBase, FLIGHT_MVP_SERVICE_FEE_VND: '0' }).FLIGHT_MVP_SERVICE_FEE_VND).toBe('0');
+
+    expect(() =>
+      createApp({
+        flightPricingConfig: {
+          provisionalPolicyApproved: false,
+          serviceFeeVnd: '-1',
+          policy: PROVISIONAL_MVP_PRICING_POLICY,
+        },
+      }),
+    ).toThrow();
   });
 
   it('returns ONE_WAY OpenAPI response with 2 ADT + 1 CHD + 1 INF price breakdown and VI/EN localization', async () => {

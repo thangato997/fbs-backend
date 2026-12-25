@@ -248,6 +248,10 @@ export class FlightFareClassRepository extends BaseRepository<FlightFareClass> {
     });
   }
 
+  /**
+   * Atomically decrements `seats_available` with optimistic version check (AGENTS.md §4).
+   * Returns true iff exactly 1 row was updated.
+   */
   async decrementSeatsAvailable(
     fareClassId: number,
     count: number,
@@ -278,6 +282,9 @@ export class FlightFareClassRepository extends BaseRepository<FlightFareClass> {
     return Number(metadata) === 1;
   }
 
+  /**
+   * Atomically releases `seats_available` on booking expiry or cancellation.
+   */
   async incrementSeatsAvailable(
     fareClassId: number,
     count: number,
@@ -330,6 +337,10 @@ export class SeatInventoryRepository extends BaseRepository<SeatInventory> {
     });
   }
 
+  /**
+   * Updates seat status using `instance.save()` so Sequelize `version` optimistic locking
+   * throws `OptimisticLockError` on concurrent seat contention.
+   */
   async updateStatusOptimistic(
     seat: SeatInventory,
     nextStatus: SeatStatus,

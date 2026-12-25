@@ -123,10 +123,15 @@ export function loadMvpPricingConfigFromEnv(
   });
 }
 
+let cachedDefaultMvpPricingConfig: MvpFlightPricingConfig | null = null;
+
 export function getDefaultMvpPricingConfig(): MvpFlightPricingConfig {
-  return createValidatedMvpPricingConfig({
-    provisionalPolicyApproved: false,
-    serviceFeeVnd: env.FLIGHT_MVP_SERVICE_FEE_VND,
-    policy: PROVISIONAL_MVP_PRICING_POLICY,
-  });
+  if (!cachedDefaultMvpPricingConfig) {
+    cachedDefaultMvpPricingConfig = createValidatedMvpPricingConfig({
+      provisionalPolicyApproved: false,
+      serviceFeeVnd: env.FLIGHT_MVP_SERVICE_FEE_VND,
+      policy: PROVISIONAL_MVP_PRICING_POLICY,
+    });
+  }
+  return cachedDefaultMvpPricingConfig;
 }

@@ -48,7 +48,7 @@ const envSchema = z
         NON_NEGATIVE_DECIMAL_PATTERN,
         'FLIGHT_MVP_SERVICE_FEE_VND must be a valid non-negative decimal string',
       )
-      .default('0'),
+      .optional(),
   })
   .superRefine((val, ctx) => {
     if (val.NODE_ENV === 'production') {
@@ -87,8 +87,19 @@ const envSchema = z
           message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET',
         });
       }
+      if (val.FLIGHT_MVP_SERVICE_FEE_VND === undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['FLIGHT_MVP_SERVICE_FEE_VND'],
+          message: 'Production must set an explicit non-negative FLIGHT_MVP_SERVICE_FEE_VND',
+        });
+      }
     }
-  });
+  })
+  .transform((val) => ({
+    ...val,
+    FLIGHT_MVP_SERVICE_FEE_VND: val.FLIGHT_MVP_SERVICE_FEE_VND ?? '0',
+  }));
 
 export type Env = z.infer<typeof envSchema>;
 
