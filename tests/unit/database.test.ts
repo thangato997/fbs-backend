@@ -159,9 +159,11 @@ describe('parseEnv production fail-fast guardrails', () => {
       DB_PASSWORD: 'strong-prod-password',
       JWT_ACCESS_SECRET: 'prod-access-secret-at-least-32-chars-long',
       JWT_REFRESH_SECRET: 'prod-refresh-secret-at-least-32-chars-long',
+      FLIGHT_MVP_SERVICE_FEE_VND: '0',
     });
     expect(parsed.NODE_ENV).toBe('production');
     expect(parsed.DB_PASSWORD).toBe('strong-prod-password');
+    expect(parsed.FLIGHT_MVP_SERVICE_FEE_VND).toBe('0');
   });
 });
 

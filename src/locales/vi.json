@@ -10,6 +10,26 @@
     "forgotPasswordSuccess": "Đã gửi liên kết đặt lại mật khẩu (hiệu lực 15 phút).",
     "resetPasswordSuccess": "Đặt lại mật khẩu thành công."
   },
+  "flight": {
+    "durationDisplay": "{{hours}}g {{minutes}}p",
+    "stopDirect": "Bay thẳng",
+    "highlights": {
+      "carryOn": "Hành lý xách tay {{kg}}kg",
+      "checkedBaggageIncluded": "Hành lý ký gửi {{kg}}kg",
+      "checkedBaggageNone": "Không gồm hành lý ký gửi",
+      "refundableFree": "Hoàn vé miễn phí",
+      "refundableWithFee": "Được hoàn vé (có phí)",
+      "nonRefundable": "Không hoàn vé",
+      "exchangeableFree": "Đổi lịch bay miễn phí",
+      "exchangeable": "Được đổi lịch bay",
+      "nonExchangeable": "Không hỗ trợ đổi lịch"
+    },
+    "errors": {
+      "unknownOrigin": "Mã sân bay đi không tồn tại: {{code}}",
+      "unknownDestination": "Mã sân bay đến không tồn tại: {{code}}",
+      "cutoffViolated": "Ngày khởi hành {{date}} nằm trong thời gian ngừng bán {{hours}} giờ trước giờ bay (BR-04)"
+    }
+  },
   "member": {
     "bookingStatus": {
       "DRAFT": "Bản nháp",
