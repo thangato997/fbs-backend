@@ -6,7 +6,11 @@ import { Decimal } from 'decimal.js';
  */
 export function toVndNumber(value: string | number | Decimal): number {
   const dec = value instanceof Decimal ? value : new Decimal(value);
-  return dec.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber();
+  const rounded = dec.toDecimalPlaces(0, Decimal.ROUND_HALF_UP).toNumber();
+  if (!Number.isSafeInteger(rounded)) {
+    throw new RangeError(`VND amount exceeds safe integer range: ${String(value)}`);
+  }
+  return rounded;
 }
 
 /**

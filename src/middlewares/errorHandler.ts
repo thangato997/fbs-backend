@@ -51,6 +51,7 @@ export function errorHandler(
       code: err.code,
       message: translatedMessage,
       details: err.details,
+      repriceChange: err.repriceChange,
     });
     return;
   }

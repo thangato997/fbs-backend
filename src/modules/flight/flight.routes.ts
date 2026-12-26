@@ -6,6 +6,8 @@ import {
   getDefaultMvpPricingConfig,
   type MvpFlightPricingConfig,
 } from './flight-pricing.config.js';
+import { FlightRepriceController } from './flight-reprice.controller.js';
+import { flightRepriceSchema } from './flight-reprice.schema.js';
 import { FlightSearchController } from './flight-search.controller.js';
 import { flightSearchSchema } from './flight-search.schema.js';
 
@@ -24,6 +26,13 @@ export function createFlightRouter(options?: CreateFlightRouterOptions): Router 
     '/search',
     validate({ body: flightSearchSchema }),
     asyncHandler((req, res) => searchController.searchFlights(req, res)),
+  );
+
+  const repriceController = new FlightRepriceController(pricingConfig);
+  router.post(
+    '/reprice',
+    validate({ body: flightRepriceSchema }),
+    asyncHandler((req, res) => repriceController.reprice(req, res)),
   );
 
   return router;

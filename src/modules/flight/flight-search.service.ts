@@ -7,9 +7,10 @@ import {
   type Flight,
   type FlightFareClass,
   flightRepository,
-  FlightStatus,
+  type FlightStatus,
 } from '../../database/index.js';
 import { AppError, type ErrorDetail, type PageMeta } from '../common/apiResponse.js';
+import { type Clock, ELIGIBLE_FLIGHT_STATUSES } from './flight-common.js';
 import {
   getDefaultMvpPricingConfig,
   type MvpFlightPricingConfig,
@@ -29,17 +30,12 @@ import {
   type SupportedLocale,
 } from './flight-search.timezone.js';
 
-export type Clock = () => Date;
+export type { Clock } from './flight-common.js';
 
 export const DOMESTIC_CUTOFF_HOURS = 3;
 export const INTERNATIONAL_CUTOFF_HOURS = 6;
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_MINUTE = 60_000;
-
-const ELIGIBLE_FLIGHT_STATUSES = new Set<FlightStatus>([
-  FlightStatus.ON_TIME,
-  FlightStatus.DELAYED,
-]);
 
 export interface EligibleFlightCandidate {
   flightId: number;

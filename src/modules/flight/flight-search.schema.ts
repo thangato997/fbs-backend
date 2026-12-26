@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { CabinClass } from '../../database/models/FlightFareClass.model.js';
+import { createPassengerCountsSchema } from './flight-common.js';
 
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const IATA_AIRPORT_PATTERN = /^[A-Z]{3}$/;
@@ -112,28 +113,7 @@ export const flightSearchSchema = z
   .object({
     tripType: z.enum(['ONE_WAY', 'ROUND_TRIP', 'MULTI_CITY']),
     segments: z.array(flightSearchSegmentSchema).min(1).max(5),
-    passengers: z
-      .object({
-        adult: z.number().int().min(1).max(9),
-        child: z.number().int().min(0).max(8),
-        infant: z.number().int().min(0).max(9),
-      })
-      .superRefine((passengers, ctx) => {
-        if (passengers.adult + passengers.child > 9) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ['child'],
-            message: 'Total adult and child passengers must not exceed 9 (BR-03)',
-          });
-        }
-        if (passengers.infant > passengers.adult) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ['infant'],
-            message: 'Infant count must not exceed adult count (BR-02)',
-          });
-        }
-      }),
+    passengers: createPassengerCountsSchema(),
     cabinClass: z.nativeEnum(CabinClass),
     directOnly: z.boolean().default(false),
     filters: flightSearchFiltersSchema,
