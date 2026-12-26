@@ -49,12 +49,21 @@ export interface ErrorDetail {
   reason: string;
 }
 
+export interface RepriceChange {
+  oldTotalAmount: number;
+  newTotalAmount: number;
+  priceDifference: number;
+  newRepriceToken: string;
+  expiresAt: string;
+}
+
 export interface ApiErrorResponse {
   success: false;
   error: {
     code: ErrorCode;
     message: string;
     details?: ErrorDetail[];
+    repriceChange?: RepriceChange;
   };
   meta: ResponseMeta;
 }
@@ -63,18 +72,21 @@ export class AppError extends Error {
   public readonly statusCode: number;
   public readonly code: ErrorCode;
   public readonly details?: ErrorDetail[];
+  public readonly repriceChange?: RepriceChange;
 
   constructor(options: {
     statusCode: number;
     code: ErrorCode;
     message?: string;
     details?: ErrorDetail[];
+    repriceChange?: RepriceChange;
   }) {
     super(options.message ?? options.code);
     this.name = 'AppError';
     this.statusCode = options.statusCode;
     this.code = options.code;
     this.details = options.details;
+    this.repriceChange = options.repriceChange;
   }
 }
 
@@ -106,6 +118,7 @@ export function sendError(
     code: ErrorCode;
     message: string;
     details?: ErrorDetail[];
+    repriceChange?: RepriceChange;
   },
 ): Response<ApiErrorResponse> {
   const payload: ApiErrorResponse = {
@@ -114,6 +127,7 @@ export function sendError(
       code: options.code,
       message: options.message,
       ...(options.details && options.details.length > 0 ? { details: options.details } : {}),
+      ...(options.repriceChange ? { repriceChange: options.repriceChange } : {}),
     },
     meta: buildMeta(req),
   };

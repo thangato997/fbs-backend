@@ -27,7 +27,10 @@
     "errors": {
       "unknownOrigin": "Unknown origin airport code: {{code}}",
       "unknownDestination": "Unknown destination airport code: {{code}}",
-      "cutoffViolated": "Departure date {{date}} is within the {{hours}}h sales cutoff (BR-04)"
+      "cutoffViolated": "Departure date {{date}} is within the {{hours}}h sales cutoff (BR-04)",
+      "repriceFlightNotFound": "Flight not found: {{flightId}}",
+      "repriceFlightUnavailable": "Flight {{flightId}} is not available for repricing.",
+      "repriceFareClassNotFound": "Fare class {{fareClassId}} does not belong to the selected flight."
     }
   },
   "member": {

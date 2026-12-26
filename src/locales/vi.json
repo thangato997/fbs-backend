@@ -27,7 +27,10 @@
     "errors": {
       "unknownOrigin": "Mã sân bay đi không tồn tại: {{code}}",
       "unknownDestination": "Mã sân bay đến không tồn tại: {{code}}",
-      "cutoffViolated": "Ngày khởi hành {{date}} nằm trong thời gian ngừng bán {{hours}} giờ trước giờ bay (BR-04)"
+      "cutoffViolated": "Ngày khởi hành {{date}} nằm trong thời gian ngừng bán {{hours}} giờ trước giờ bay (BR-04)",
+      "repriceFlightNotFound": "Không tìm thấy chuyến bay: {{flightId}}",
+      "repriceFlightUnavailable": "Chuyến bay {{flightId}} không còn khả dụng để xác thực giá.",
+      "repriceFareClassNotFound": "Hạng vé {{fareClassId}} không thuộc chuyến bay đã chọn."
     }
   },
   "member": {
