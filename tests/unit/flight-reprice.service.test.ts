@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   type Airport,
   CabinClass,
@@ -86,6 +86,10 @@ function makeFlight(overrides: Partial<Flight> = {}): Flight {
 }
 
 describe('FlightRepriceService pricing breakdown', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('rounds child/infant base fares with ROUND_HALF_UP and keeps breakdown totals consistent', async () => {
     const pricingConfig: MvpFlightPricingConfig = {
       provisionalPolicyApproved: false,
@@ -98,7 +102,7 @@ describe('FlightRepriceService pricing breakdown', () => {
       surcharge: '0.00',
     });
     const flight = makeFlight({ fareClasses: [fareClass] });
-    vi.spyOn(flightRepository, 'findWithDetails').mockResolvedValue(flight);
+    vi.spyOn(flightRepository, 'findForReprice').mockResolvedValue([flight]);
 
     // ADT: 1,000,002 + 100,000 + 60,000 = 1,160,002
     // CHD: 1,000,002 * 0.75 = 750,001.5 -> 750,002 + 100,000 + 60,000 = 910,002
@@ -127,14 +131,14 @@ describe('FlightRepriceService pricing breakdown', () => {
           passengerType: 'ADT',
           count: 1,
           unitBaseFare: 1000002,
-          unitTaxAndSurcharge: 100000,
+          unitTaxAndSurcharge: 160000,
           unitTotalAllIn: 1160002,
         },
         {
           passengerType: 'CHD',
           count: 1,
           unitBaseFare: 750002,
-          unitTaxAndSurcharge: 100000,
+          unitTaxAndSurcharge: 160000,
           unitTotalAllIn: 910002,
         },
         {
@@ -146,6 +150,9 @@ describe('FlightRepriceService pricing breakdown', () => {
         },
       ],
     });
+    for (const item of result.priceBreakdown.passengerBreakdown) {
+      expect(item.unitBaseFare + item.unitTaxAndSurcharge).toBe(item.unitTotalAllIn);
+    }
     expect(result.segments[0]?.seatsAvailable).toBe(10);
   });
 });

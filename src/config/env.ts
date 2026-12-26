@@ -38,6 +38,7 @@ const envSchema = z
       .default(DEV_DEFAULT_ENCRYPTION_KEY),
     JWT_ACCESS_SECRET: z.string().min(16).default(DEV_DEFAULT_JWT_ACCESS_SECRET),
     JWT_REFRESH_SECRET: z.string().min(16).default(DEV_DEFAULT_JWT_REFRESH_SECRET),
+    JWT_REPRICE_SECRET: z.string().min(16).optional(),
     JWT_ACCESS_EXPIRES_IN: z.coerce.number().int().min(60).default(3600),
     JWT_REFRESH_EXPIRES_IN: z.coerce.number().int().min(300).default(604800),
     BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(10),
@@ -86,6 +87,25 @@ const envSchema = z
           path: ['JWT_REFRESH_SECRET'],
           message: 'JWT_REFRESH_SECRET must differ from JWT_ACCESS_SECRET',
         });
+      }
+      if (val.JWT_REPRICE_SECRET !== undefined) {
+        if (val.JWT_REPRICE_SECRET.length < 32) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['JWT_REPRICE_SECRET'],
+            message: 'Production JWT_REPRICE_SECRET must be at least 32 characters',
+          });
+        }
+        if (
+          val.JWT_REPRICE_SECRET === val.JWT_ACCESS_SECRET ||
+          val.JWT_REPRICE_SECRET === val.JWT_REFRESH_SECRET
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['JWT_REPRICE_SECRET'],
+            message: 'JWT_REPRICE_SECRET must differ from JWT_ACCESS_SECRET and JWT_REFRESH_SECRET',
+          });
+        }
       }
       if (val.FLIGHT_MVP_SERVICE_FEE_VND === undefined) {
         ctx.addIssue({

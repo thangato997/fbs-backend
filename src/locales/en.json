@@ -30,7 +30,10 @@
       "cutoffViolated": "Departure date {{date}} is within the {{hours}}h sales cutoff (BR-04)",
       "repriceFlightNotFound": "Flight not found: {{flightId}}",
       "repriceFlightUnavailable": "Flight {{flightId}} is not available for repricing.",
-      "repriceFareClassNotFound": "Fare class {{fareClassId}} does not belong to the selected flight."
+      "repriceFareClassNotFound": "Fare class {{fareClassId}} does not belong to the selected flight.",
+      "repriceCutoffViolated": "Flight {{flightId}} is past the {{hours}}h sales cutoff before departure (BR-04).",
+      "repriceTokenExpired": "Reprice token has expired.",
+      "repriceTokenInvalid": "Reprice token is invalid."
     }
   },
   "member": {

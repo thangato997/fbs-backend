@@ -68,6 +68,63 @@ describe('flightRepriceSchema', () => {
     expect(() => repricePassengerCountsSchema.parse({ adult: 2, child: 1, infant: 2 })).not.toThrow();
   });
 
+  it('rejects duplicate flightId across selectedSegments at the duplicate path', () => {
+    const result = flightRepriceSchema.safeParse({
+      selectedSegments: [
+        { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000 },
+        { flightId: 10, fareClassId: 101, quotedTotalAmount: 2500000 },
+      ],
+      passengers: { adult: 1 },
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues[0]?.path).toEqual(['selectedSegments', 1, 'flightId']);
+    }
+  });
+
+  it('bounds quotedTotalAmount by MAX_SAFE_INTEGER and the safe sum across segments', () => {
+    const decimalQuoted = flightRepriceSchema.parse({
+      selectedSegments: [
+        { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000.4 },
+      ],
+      passengers: { adult: 1 },
+    });
+    expect(decimalQuoted.selectedSegments[0]?.quotedTotalAmount).toBe(2030000.4);
+
+    const maxQuoted = flightRepriceSchema.parse({
+      selectedSegments: [
+        { flightId: 10, fareClassId: 100, quotedTotalAmount: Number.MAX_SAFE_INTEGER },
+      ],
+      passengers: { adult: 1 },
+    });
+    expect(maxQuoted.selectedSegments[0]?.quotedTotalAmount).toBe(Number.MAX_SAFE_INTEGER);
+
+    expect(() =>
+      flightRepriceSchema.parse({
+        selectedSegments: [
+          {
+            flightId: 10,
+            fareClassId: 100,
+            quotedTotalAmount: Number.MAX_SAFE_INTEGER + 1,
+          },
+        ],
+        passengers: { adult: 1 },
+      }),
+    ).toThrow();
+
+    const overflowSum = flightRepriceSchema.safeParse({
+      selectedSegments: [
+        { flightId: 10, fareClassId: 100, quotedTotalAmount: Number.MAX_SAFE_INTEGER },
+        { flightId: 11, fareClassId: 200, quotedTotalAmount: 1 },
+      ],
+      passengers: { adult: 1 },
+    });
+    expect(overflowSum.success).toBe(false);
+    if (!overflowSum.success) {
+      expect(overflowSum.error.issues[0]?.path).toEqual(['selectedSegments']);
+    }
+  });
+
   it('requires passengers object', () => {
     expect(() =>
       flightRepriceSchema.parse({ selectedSegments: validPayload.selectedSegments }),

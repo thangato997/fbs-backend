@@ -1,38 +1,53 @@
+import { Decimal } from 'decimal.js';
 import { z } from 'zod';
+import { createPassengerCountsSchema } from './flight-common.js';
 
-export const repricePassengerCountsSchema = z
-  .object({
-    adult: z.number().int().min(1).max(9),
-    child: z.number().int().min(0).max(8).default(0),
-    infant: z.number().int().min(0).max(9).default(0),
-  })
-  .superRefine((passengers, ctx) => {
-    if (passengers.adult + passengers.child > 9) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['child'],
-        message: 'Total adult and child passengers must not exceed 9 (BR-03)',
-      });
-    }
-    if (passengers.infant > passengers.adult) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['infant'],
-        message: 'Infant count must not exceed adult count (BR-02)',
-      });
-    }
-  });
+export const repricePassengerCountsSchema = createPassengerCountsSchema({
+  defaultZero: true,
+});
 
 export const repriceSelectedSegmentSchema = z.object({
   flightId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   fareClassId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  quotedTotalAmount: z.number().finite().nonnegative(),
+  quotedTotalAmount: z
+    .number()
+    .finite()
+    .nonnegative()
+    .max(Number.MAX_SAFE_INTEGER),
 });
 
-export const flightRepriceSchema = z.object({
-  selectedSegments: z.array(repriceSelectedSegmentSchema).min(1).max(5),
-  passengers: repricePassengerCountsSchema,
-});
+export const flightRepriceSchema = z
+  .object({
+    selectedSegments: z.array(repriceSelectedSegmentSchema).min(1).max(5),
+    passengers: repricePassengerCountsSchema,
+  })
+  .superRefine((payload, ctx) => {
+    const seenFlightIds = new Map<number, number>();
+    payload.selectedSegments.forEach((segment, index) => {
+      const firstIndex = seenFlightIds.get(segment.flightId);
+      if (firstIndex !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['selectedSegments', index, 'flightId'],
+          message: `flightId ${segment.flightId} is duplicated in selectedSegments (first seen at index ${firstIndex})`,
+        });
+      } else {
+        seenFlightIds.set(segment.flightId, index);
+      }
+    });
+
+    const quotedTotal = payload.selectedSegments.reduce(
+      (sum, segment) => sum.plus(new Decimal(segment.quotedTotalAmount)),
+      new Decimal(0),
+    );
+    if (quotedTotal.gt(Number.MAX_SAFE_INTEGER)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['selectedSegments'],
+        message: 'Total quotedTotalAmount exceeds the safe integer range',
+      });
+    }
+  });
 
 export type RepriceInput = z.infer<typeof flightRepriceSchema>;
 export type RepriceSelectedSegmentInput = z.infer<typeof repriceSelectedSegmentSchema>;

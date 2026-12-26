@@ -233,6 +233,77 @@ export class FlightRepository extends BaseRepository<Flight> {
       ],
     });
   }
+
+  async findForReprice(
+    flightIds: number[],
+    fareClassIds: number[],
+    options?: QueryOptions,
+  ): Promise<Flight[]> {
+    const uniqueFlightIds = Array.from(new Set(flightIds));
+    const uniqueFareClassIds = Array.from(new Set(fareClassIds));
+    if (uniqueFlightIds.length === 0) {
+      return [];
+    }
+
+    return this.findAll({
+      ...options,
+      attributes: [
+        'id',
+        'flightNumber',
+        'airlineId',
+        'aircraftId',
+        'departureAirportId',
+        'arrivalAirportId',
+        'departureTerminal',
+        'arrivalTerminal',
+        'departureTime',
+        'arrivalTime',
+        'status',
+      ],
+      where: {
+        id: { [Op.in]: uniqueFlightIds },
+      },
+      include: [
+        {
+          model: Airline,
+          as: 'airline',
+          attributes: ['id', 'codeIata', 'name', 'isActive'],
+        },
+        {
+          model: Aircraft,
+          as: 'aircraft',
+          attributes: ['id', 'modelName'],
+        },
+        {
+          model: Airport,
+          as: 'departureAirport',
+          attributes: ['id', 'codeIata', 'cityName', 'airportName', 'countryCode', 'timezone'],
+        },
+        {
+          model: Airport,
+          as: 'arrivalAirport',
+          attributes: ['id', 'codeIata', 'cityName', 'airportName', 'countryCode', 'timezone'],
+        },
+        {
+          model: FlightFareClass,
+          as: 'fareClasses',
+          attributes: [
+            'id',
+            'flightId',
+            'fareFamilyName',
+            'baseFare',
+            'taxAmount',
+            'surcharge',
+            'seatsAvailable',
+          ],
+          where: {
+            id: { [Op.in]: uniqueFareClassIds },
+          },
+          required: false,
+        },
+      ],
+    });
+  }
 }
 
 export class FlightFareClassRepository extends BaseRepository<FlightFareClass> {

@@ -87,6 +87,17 @@ function makeFlight(overrides: Partial<Flight> & Record<string, unknown> = {}): 
   } as unknown as Flight;
 }
 
+function makeInternationalAirport(): Airport {
+  return makeAirport({
+    id: 3,
+    codeIata: 'SIN',
+    cityName: 'Singapore',
+    airportName: 'Changi',
+    countryCode: 'SG',
+    timezone: 'Asia/Singapore',
+  });
+}
+
 describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
   const fixedNow = new Date('2026-12-25T02:00:00.000Z');
   const expectedExpiresAt = new Date(fixedNow.getTime() + 15 * 60 * 1000).toISOString();
@@ -104,8 +115,21 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
       byId.set(Number(flight.id), flight);
     }
     return vi
-      .spyOn(flightRepository, 'findWithDetails')
-      .mockImplementation(async (id: number) => byId.get(Number(id)) ?? null);
+      .spyOn(flightRepository, 'findForReprice')
+      .mockImplementation(async (flightIds: number[], fareClassIds: number[]) => {
+        const result: Flight[] = [];
+        for (const flightId of flightIds) {
+          const flight = byId.get(Number(flightId));
+          if (!flight) {
+            continue;
+          }
+          const selectedFareClasses = (flight.fareClasses ?? []).filter((fareClass) =>
+            fareClassIds.includes(Number(fareClass.id)),
+          );
+          result.push({ ...flight, fareClasses: selectedFareClasses } as Flight);
+        }
+        return result;
+      });
   }
 
   beforeEach(() => {
@@ -211,19 +235,12 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
 
   it('returns 200 with per-type breakdown for 2 ADT + 1 CHD + 1 INF, international flag, and service fee', async () => {
     const app = buildApp('60000');
-    const sin = makeAirport({
-      id: 3,
-      codeIata: 'SIN',
-      cityName: 'Singapore',
-      airportName: 'Changi',
-      countryCode: 'SG',
-      timezone: 'Asia/Singapore',
-    });
+    const sin = makeInternationalAirport();
     mockFlights([
       makeFlight({
         arrivalAirport: sin,
-        departureTime: new Date('2026-12-25T05:30:00.000Z'),
-        arrivalTime: new Date('2026-12-25T08:00:00.000Z'),
+        departureTime: new Date('2026-12-25T08:30:00.000Z'), // 6h30 after fixedNow (>= 6h BR-04)
+        arrivalTime: new Date('2026-12-25T11:00:00.000Z'),
       }),
     ]);
 
@@ -250,14 +267,14 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
           passengerType: 'ADT',
           count: 2,
           unitBaseFare: 1450000,
-          unitTaxAndSurcharge: 580000,
+          unitTaxAndSurcharge: 640000,
           unitTotalAllIn: 2090000,
         },
         {
           passengerType: 'CHD',
           count: 1,
           unitBaseFare: 1087500,
-          unitTaxAndSurcharge: 580000,
+          unitTaxAndSurcharge: 640000,
           unitTotalAllIn: 1727500,
         },
         {
@@ -269,9 +286,12 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
         },
       ],
     });
+    for (const item of res.body.data.priceBreakdown.passengerBreakdown) {
+      expect(item.unitBaseFare + item.unitTaxAndSurcharge).toBe(item.unitTotalAllIn);
+    }
     expect(res.body.data.segments[0].arrival).toMatchObject({
       airportCode: 'SIN',
-      localDateTime: '2026-12-25T16:00:00+08:00',
+      localDateTime: '2026-12-25T19:00:00+08:00',
       displayDate: 'Fri, 25/12/2026',
     });
 
@@ -454,7 +474,7 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
     });
   });
 
-  it('recomputes multi-segment itineraries across all selected segments and signs all segments', async () => {
+  it('recomputes multi-segment itineraries, queries findForReprice once, and signs all segments', async () => {
     const app = buildApp('0');
     const han = makeAirport({
       id: 2,
@@ -462,14 +482,7 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
       cityName: 'Ha Noi',
       airportName: 'Noi Bai',
     });
-    const sin = makeAirport({
-      id: 3,
-      codeIata: 'SIN',
-      cityName: 'Singapore',
-      airportName: 'Changi',
-      countryCode: 'SG',
-      timezone: 'Asia/Singapore',
-    });
+    const sin = makeInternationalAirport();
     const flight10 = makeFlight({});
     const flight11 = makeFlight({
       id: 11,
@@ -492,7 +505,7 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
         }),
       ],
     });
-    mockFlights([flight10, flight11]);
+    const findForRepriceSpy = mockFlights([flight10, flight11]);
 
     const res = await request(app)
       .post('/api/v1/public/flights/reprice')
@@ -505,6 +518,11 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
       })
       .expect(200);
 
+    expect(findForRepriceSpy).toHaveBeenCalledTimes(1);
+    expect(findForRepriceSpy.mock.calls[0]?.slice(0, 2)).toEqual([
+      [10, 11],
+      [100, 200],
+    ]);
     expect(res.body.data.isInternational).toBe(true);
     expect(res.body.data.segments).toHaveLength(2);
     expect(res.body.data.segments[1]).toMatchObject({
@@ -582,6 +600,34 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
     });
   });
 
+  it('rejects a fractional quotedTotalAmount mismatch instead of rounding it to 200 OK', async () => {
+    const app = buildApp('0');
+    mockFlights([makeFlight({})]);
+
+    const res = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .send({
+        selectedSegments: [
+          { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000.4 },
+        ],
+        passengers: { adult: 1, child: 0, infant: 0 },
+      })
+      .expect(409);
+
+    expect(res.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'PRICE_CHANGED',
+        repriceChange: {
+          newTotalAmount: 2030000,
+          newRepriceToken: expect.any(String),
+        },
+      },
+    });
+    const decoded = jwt.decode(res.body.error.repriceChange.newRepriceToken) as RepriceTokenPayload;
+    expect(decoded.totalAmount).toBe(2030000);
+  });
+
   it('returns 400 VALIDATION_FAILED for malformed request bodies', async () => {
     const app = buildApp('0');
     mockFlights([makeFlight({})]);
@@ -633,6 +679,276 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
       })
       .expect(400);
     expect(negativeQuoted.body.error.code).toBe('VALIDATION_FAILED');
+
+    const unsafeQuoted = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .send({
+        selectedSegments: [
+          {
+            flightId: 10,
+            fareClassId: 100,
+            quotedTotalAmount: Number.MAX_SAFE_INTEGER + 1,
+          },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(400);
+    expect(unsafeQuoted.body.error).toMatchObject({
+      code: 'VALIDATION_FAILED',
+      details: expect.arrayContaining([
+        expect.objectContaining({ field: 'selectedSegments.0.quotedTotalAmount' }),
+      ]),
+    });
+  });
+
+  it('rejects duplicate flightId across selectedSegments at selectedSegments.1.flightId', async () => {
+    const app = buildApp('0');
+    mockFlights([makeFlight({})]);
+
+    const res = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .send({
+        selectedSegments: [
+          { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000 },
+          { flightId: 10, fareClassId: 101, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(400);
+
+    expect(res.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        details: [
+          expect.objectContaining({
+            field: 'selectedSegments.1.flightId',
+          }),
+        ],
+      },
+    });
+  });
+
+  it('enforces domestic BR-04 cutoff boundaries (2h59 fails, 3h00 passes)', async () => {
+    const app = buildApp('0');
+    mockFlights([
+      makeFlight({
+        id: 20,
+        departureTime: new Date('2026-12-25T04:59:00.000Z'), // 2h59 after fixedNow
+        arrivalTime: new Date('2026-12-25T07:09:00.000Z'),
+      }),
+      makeFlight({
+        id: 21,
+        departureTime: new Date('2026-12-25T05:00:00.000Z'), // exactly 3h
+        arrivalTime: new Date('2026-12-25T07:10:00.000Z'),
+      }),
+    ]);
+
+    const failRes = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .set('Accept-Language', 'vi')
+      .send({
+        selectedSegments: [
+          { flightId: 20, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(400);
+    expect(failRes.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        details: [
+          {
+            field: 'selectedSegments.0.flightId',
+            reason: 'Chuyến bay 20 đã quá thời gian ngừng bán 3 giờ trước giờ khởi hành (BR-04).',
+          },
+        ],
+      },
+    });
+
+    const passRes = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .send({
+        selectedSegments: [
+          { flightId: 21, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(200);
+    expect(passRes.body.success).toBe(true);
+  });
+
+  it('enforces international BR-04 cutoff boundaries (5h59 fails, 6h00 passes)', async () => {
+    const app = buildApp('0');
+    const sin = makeInternationalAirport();
+    mockFlights([
+      makeFlight({
+        id: 22,
+        arrivalAirport: sin,
+        departureTime: new Date('2026-12-25T07:59:00.000Z'), // 5h59 after fixedNow
+        arrivalTime: new Date('2026-12-25T10:00:00.000Z'),
+      }),
+      makeFlight({
+        id: 23,
+        arrivalAirport: sin,
+        departureTime: new Date('2026-12-25T08:00:00.000Z'), // exactly 6h
+        arrivalTime: new Date('2026-12-25T10:00:00.000Z'),
+      }),
+    ]);
+
+    const failRes = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .set('Accept-Language', 'en')
+      .send({
+        selectedSegments: [
+          { flightId: 22, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(400);
+    expect(failRes.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        details: [
+          {
+            field: 'selectedSegments.0.flightId',
+            reason: 'Flight 22 is past the 6h sales cutoff before departure (BR-04).',
+          },
+        ],
+      },
+    });
+
+    const passRes = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .send({
+        selectedSegments: [
+          { flightId: 23, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(200);
+    expect(passRes.body.success).toBe(true);
+  });
+
+  it('rejects a flight whose departureTime is in the past even when status is ON_TIME', async () => {
+    const app = buildApp('0');
+    mockFlights([
+      makeFlight({
+        id: 24,
+        departureTime: new Date('2026-12-25T01:00:00.000Z'),
+        arrivalTime: new Date('2026-12-25T03:00:00.000Z'),
+        status: FlightStatus.ON_TIME,
+      }),
+    ]);
+
+    const res = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .set('Accept-Language', 'vi')
+      .send({
+        selectedSegments: [
+          { flightId: 24, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(400);
+    expect(res.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        details: [
+          {
+            field: 'selectedSegments.0.flightId',
+            reason: 'Chuyến bay 24 đã quá thời gian ngừng bán 3 giờ trước giờ khởi hành (BR-04).',
+          },
+        ],
+      },
+    });
+  });
+
+  it('serializes MySQL BIGINT string ids to numbers and matches fareClassId precisely', async () => {
+    const app = buildApp('0');
+    mockFlights([
+      makeFlight({
+        id: '10' as unknown as number,
+        fareClasses: [makeFareClass({ id: '100' as unknown as number })],
+      }),
+    ]);
+
+    const res = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .send({
+        selectedSegments: [
+          { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(200);
+
+    expect(res.body.data.segments[0].flightId).toBe(10);
+    expect(res.body.data.segments[0].fareClassId).toBe(100);
+    expect(typeof res.body.data.segments[0].flightId).toBe('number');
+    expect(typeof res.body.data.segments[0].fareClassId).toBe('number');
+    const decoded = jwt.decode(res.body.data.repriceToken) as RepriceTokenPayload;
+    expect(decoded.flightId).toBe(10);
+    expect(decoded.fareClassId).toBe(100);
+    expect(decoded.segments).toEqual([{ flightId: 10, fareClassId: 100 }]);
+  });
+
+  it('allows reprice for FlightStatus.DELAYED', async () => {
+    const app = buildApp('0');
+    mockFlights([makeFlight({ status: FlightStatus.DELAYED })]);
+
+    const res = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .send({
+        selectedSegments: [
+          { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.priceChanged).toBe(false);
+  });
+
+  it('rejects an inactive airline with 400 VALIDATION_FAILED', async () => {
+    const app = buildApp('0');
+    mockFlights([
+      makeFlight({
+        airline: {
+          id: 1,
+          codeIata: 'VN',
+          name: 'Vietnam Airlines',
+          logoUrl: null,
+          isActive: false,
+        } as unknown as Flight['airline'],
+      }),
+    ]);
+
+    const res = await request(app)
+      .post('/api/v1/public/flights/reprice')
+      .set('Accept-Language', 'en')
+      .send({
+        selectedSegments: [
+          { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000 },
+        ],
+        passengers: { adult: 1 },
+      })
+      .expect(400);
+    expect(res.body).toMatchObject({
+      success: false,
+      error: {
+        code: 'VALIDATION_FAILED',
+        details: [
+          {
+            field: 'selectedSegments.0.flightId',
+            reason: 'Flight 10 is not available for repricing.',
+          },
+        ],
+      },
+    });
   });
 
   it('returns 400 VALIDATION_FAILED when flight/fare class is missing, mismatched, or not sellable', async () => {

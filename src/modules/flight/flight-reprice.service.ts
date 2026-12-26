@@ -8,10 +8,10 @@ import {
   type Flight,
   type FlightFareClass,
   flightRepository,
-  FlightStatus,
   PassengerType,
 } from '../../database/index.js';
 import { AppError, type RepriceChange } from '../common/apiResponse.js';
+import { ELIGIBLE_FLIGHT_STATUSES, type Clock as SharedClock } from './flight-common.js';
 import {
   getDefaultMvpPricingConfig,
   type MvpFlightPricingConfig,
@@ -23,19 +23,18 @@ import type {
 } from './flight-reprice.schema.js';
 import { repriceTokenService } from './flight-reprice.token.js';
 import {
+  getCutoffHours,
+  isInternationalRoute,
+  meetsSalesCutoff,
+} from './flight-search.service.js';
+import {
   type AirportEndpointInfoDto,
   computeDayOffset,
   formatAirportEndpointInfo,
   type SupportedLocale,
 } from './flight-search.timezone.js';
-import { isInternationalRoute } from './flight-search.service.js';
 
-export type Clock = () => Date;
-
-const ELIGIBLE_FLIGHT_STATUSES = new Set<FlightStatus>([
-  FlightStatus.ON_TIME,
-  FlightStatus.DELAYED,
-]);
+export type Clock = SharedClock;
 
 export interface RepriceSegmentDto {
   flightId: number;
@@ -171,82 +170,120 @@ function buildUnitPrices(params: {
   return { ADT: adt, CHD: child, INF: infant };
 }
 
+interface UnitTotalsAccumulator {
+  baseFare: Decimal;
+  taxAndSurcharge: Decimal;
+  serviceFee: Decimal;
+  totalAllIn: Decimal;
+}
+
+function createUnitTotalsAccumulator(): UnitTotalsAccumulator {
+  return {
+    baseFare: new Decimal(0),
+    taxAndSurcharge: new Decimal(0),
+    serviceFee: new Decimal(0),
+    totalAllIn: new Decimal(0),
+  };
+}
+
+function accumulateUnitTotals(
+  totals: UnitTotalsAccumulator,
+  unit: UnitPriceBreakdown,
+): void {
+  totals.baseFare = totals.baseFare.plus(unit.unitBaseFare);
+  totals.taxAndSurcharge = totals.taxAndSurcharge.plus(unit.unitTaxAndSurcharge);
+  totals.serviceFee = totals.serviceFee.plus(unit.unitServiceFee);
+  totals.totalAllIn = totals.totalAllIn.plus(unit.unitTotalAllIn);
+}
+
+function buildPassengerBreakdownItem(
+  passengerType: PassengerType,
+  count: number,
+  totals: UnitTotalsAccumulator,
+): RepricePassengerBreakdownItemDto {
+  return {
+    passengerType,
+    count,
+    unitBaseFare: toVndNumber(totals.baseFare),
+    // Per OpenAPI RepriceData, passenger-level unitTaxAndSurcharge bundles service fee
+    // so that unitBaseFare + unitTaxAndSurcharge === unitTotalAllIn.
+    unitTaxAndSurcharge: toVndNumber(totals.taxAndSurcharge.plus(totals.serviceFee)),
+    unitTotalAllIn: toVndNumber(totals.totalAllIn),
+  };
+}
+
 function buildPriceBreakdown(
   pricedSegments: PricedSegment[],
   passengers: RepriceInput['passengers'],
 ): RepricePriceBreakdownDto {
-  let totalBaseFare = 0;
-  let totalTaxAndSurcharge = 0;
-  let totalServiceFee = 0;
+  let totalBaseFare = new Decimal(0);
+  let totalTaxAndSurcharge = new Decimal(0);
+  let totalServiceFee = new Decimal(0);
 
   const unitTotals = {
-    ADT: { baseFare: 0, taxAndSurcharge: 0, totalAllIn: 0 },
-    CHD: { baseFare: 0, taxAndSurcharge: 0, totalAllIn: 0 },
-    INF: { baseFare: 0, taxAndSurcharge: 0, totalAllIn: 0 },
+    ADT: createUnitTotalsAccumulator(),
+    CHD: createUnitTotalsAccumulator(),
+    INF: createUnitTotalsAccumulator(),
   };
 
   for (const priced of pricedSegments) {
     const { ADT, CHD, INF } = priced.unitPrices;
 
-    totalBaseFare += passengers.adult * ADT.unitBaseFare;
-    totalTaxAndSurcharge += passengers.adult * ADT.unitTaxAndSurcharge;
-    totalServiceFee += passengers.adult * ADT.unitServiceFee;
-    unitTotals.ADT.baseFare += ADT.unitBaseFare;
-    unitTotals.ADT.taxAndSurcharge += ADT.unitTaxAndSurcharge;
-    unitTotals.ADT.totalAllIn += ADT.unitTotalAllIn;
+    totalBaseFare = totalBaseFare.plus(new Decimal(ADT.unitBaseFare).times(passengers.adult));
+    totalTaxAndSurcharge = totalTaxAndSurcharge.plus(
+      new Decimal(ADT.unitTaxAndSurcharge).times(passengers.adult),
+    );
+    totalServiceFee = totalServiceFee.plus(
+      new Decimal(ADT.unitServiceFee).times(passengers.adult),
+    );
+    accumulateUnitTotals(unitTotals.ADT, ADT);
 
     if (passengers.child > 0 && CHD) {
-      totalBaseFare += passengers.child * CHD.unitBaseFare;
-      totalTaxAndSurcharge += passengers.child * CHD.unitTaxAndSurcharge;
-      totalServiceFee += passengers.child * CHD.unitServiceFee;
-      unitTotals.CHD.baseFare += CHD.unitBaseFare;
-      unitTotals.CHD.taxAndSurcharge += CHD.unitTaxAndSurcharge;
-      unitTotals.CHD.totalAllIn += CHD.unitTotalAllIn;
+      totalBaseFare = totalBaseFare.plus(new Decimal(CHD.unitBaseFare).times(passengers.child));
+      totalTaxAndSurcharge = totalTaxAndSurcharge.plus(
+        new Decimal(CHD.unitTaxAndSurcharge).times(passengers.child),
+      );
+      totalServiceFee = totalServiceFee.plus(
+        new Decimal(CHD.unitServiceFee).times(passengers.child),
+      );
+      accumulateUnitTotals(unitTotals.CHD, CHD);
     }
 
     if (passengers.infant > 0 && INF) {
-      totalBaseFare += passengers.infant * INF.unitBaseFare;
-      totalTaxAndSurcharge += passengers.infant * INF.unitTaxAndSurcharge;
-      totalServiceFee += passengers.infant * INF.unitServiceFee;
-      unitTotals.INF.baseFare += INF.unitBaseFare;
-      unitTotals.INF.taxAndSurcharge += INF.unitTaxAndSurcharge;
-      unitTotals.INF.totalAllIn += INF.unitTotalAllIn;
+      totalBaseFare = totalBaseFare.plus(new Decimal(INF.unitBaseFare).times(passengers.infant));
+      totalTaxAndSurcharge = totalTaxAndSurcharge.plus(
+        new Decimal(INF.unitTaxAndSurcharge).times(passengers.infant),
+      );
+      totalServiceFee = totalServiceFee.plus(
+        new Decimal(INF.unitServiceFee).times(passengers.infant),
+      );
+      accumulateUnitTotals(unitTotals.INF, INF);
     }
   }
 
   const passengerBreakdown: RepricePassengerBreakdownItemDto[] = [
-    {
-      passengerType: PassengerType.ADT,
-      count: passengers.adult,
-      unitBaseFare: unitTotals.ADT.baseFare,
-      unitTaxAndSurcharge: unitTotals.ADT.taxAndSurcharge,
-      unitTotalAllIn: unitTotals.ADT.totalAllIn,
-    },
+    buildPassengerBreakdownItem(PassengerType.ADT, passengers.adult, unitTotals.ADT),
   ];
   if (passengers.child > 0) {
-    passengerBreakdown.push({
-      passengerType: PassengerType.CHD,
-      count: passengers.child,
-      unitBaseFare: unitTotals.CHD.baseFare,
-      unitTaxAndSurcharge: unitTotals.CHD.taxAndSurcharge,
-      unitTotalAllIn: unitTotals.CHD.totalAllIn,
-    });
+    passengerBreakdown.push(
+      buildPassengerBreakdownItem(PassengerType.CHD, passengers.child, unitTotals.CHD),
+    );
   }
   if (passengers.infant > 0) {
-    passengerBreakdown.push({
-      passengerType: PassengerType.INF,
-      count: passengers.infant,
-      unitBaseFare: unitTotals.INF.baseFare,
-      unitTaxAndSurcharge: unitTotals.INF.taxAndSurcharge,
-      unitTotalAllIn: unitTotals.INF.totalAllIn,
-    });
+    passengerBreakdown.push(
+      buildPassengerBreakdownItem(PassengerType.INF, passengers.infant, unitTotals.INF),
+    );
   }
 
+  const totalBaseFareInt = toVndNumber(totalBaseFare);
+  const totalTaxAndSurchargeInt = toVndNumber(totalTaxAndSurcharge);
+  const totalServiceFeeInt = toVndNumber(totalServiceFee);
+
   return {
-    totalBaseFare,
-    totalTaxAndSurcharge,
-    totalServiceFee,
-    totalAllInAmount: totalBaseFare + totalTaxAndSurcharge + totalServiceFee,
+    totalBaseFare: totalBaseFareInt,
+    totalTaxAndSurcharge: totalTaxAndSurchargeInt,
+    totalServiceFee: totalServiceFeeInt,
+    totalAllInAmount: toVndNumber(totalBaseFare.plus(totalTaxAndSurcharge).plus(totalServiceFee)),
     currency: 'VND',
     passengerBreakdown,
   };
@@ -323,16 +360,18 @@ export class FlightRepriceService {
     const uniqueFlightIds = Array.from(
       new Set(input.selectedSegments.map((segment) => segment.flightId)),
     );
-    const loadedFlights = await Promise.all(
-      uniqueFlightIds.map((flightId) => flightRepository.findWithDetails(flightId)),
+    const uniqueFareClassIds = Array.from(
+      new Set(input.selectedSegments.map((segment) => segment.fareClassId)),
+    );
+
+    const loadedFlights = await flightRepository.findForReprice(
+      uniqueFlightIds,
+      uniqueFareClassIds,
     );
     const flightById = new Map<number, Flight>();
-    uniqueFlightIds.forEach((flightId, index) => {
-      const flight = loadedFlights[index];
-      if (flight) {
-        flightById.set(flightId, flight);
-      }
-    });
+    for (const flight of loadedFlights) {
+      flightById.set(toSafeId(flight.id), flight);
+    }
 
     const resolvedSegments: ResolvedSegment[] = input.selectedSegments.map(
       (selected, index) => {
@@ -387,6 +426,22 @@ export class FlightRepriceService {
           );
         }
 
+        const isInternational = isInternationalRoute(
+          departureAirport.countryCode,
+          arrivalAirport.countryCode,
+        );
+        const departureTime = new Date(flight.departureTime);
+        if (!meetsSalesCutoff(departureTime, now, isInternational)) {
+          throw buildInvalidSegmentError(
+            `selectedSegments.${index}.flightId`,
+            i18next.t('flight.errors.repriceCutoffViolated', {
+              lng: locale,
+              flightId: selected.flightId,
+              hours: getCutoffHours(isInternational),
+            }),
+          );
+        }
+
         return {
           input: selected,
           flight,
@@ -395,10 +450,7 @@ export class FlightRepriceService {
           aircraft,
           departureAirport,
           arrivalAirport,
-          isInternational: isInternationalRoute(
-            departureAirport.countryCode,
-            arrivalAirport.countryCode,
-          ),
+          isInternational,
         };
       },
     );
@@ -441,7 +493,7 @@ export class FlightRepriceService {
       (sum, segment) => sum.plus(new Decimal(segment.quotedTotalAmount)),
       new Decimal(0),
     );
-    const quotedTotalAmount = toVndNumber(quotedTotalDecimal);
+    const priceChanged = !new Decimal(newTotalAmount).eq(quotedTotalDecimal);
 
     const isInternational = resolvedSegments.some((segment) => segment.isInternational);
     const tokenSegments = resolvedSegments.map((segment) => ({
@@ -449,18 +501,20 @@ export class FlightRepriceService {
       fareClassId: toSafeId(segment.fareClass.id),
     }));
 
-    if (newTotalAmount !== quotedTotalAmount) {
-      const { token, expiresAt } = repriceTokenService.sign({
-        segments: tokenSegments,
-        passengers: input.passengers,
-        totalAmount: newTotalAmount,
-        isInternational,
-        now,
-      });
+    const { token, expiresAt } = repriceTokenService.sign({
+      segments: tokenSegments,
+      passengers: input.passengers,
+      totalAmount: newTotalAmount,
+      isInternational,
+      now,
+    });
+
+    if (priceChanged) {
+      const oldTotalAmount = toVndNumber(quotedTotalDecimal);
       const repriceChange: RepriceChange = {
-        oldTotalAmount: quotedTotalAmount,
+        oldTotalAmount,
         newTotalAmount,
-        priceDifference: newTotalAmount - quotedTotalAmount,
+        priceDifference: newTotalAmount - oldTotalAmount,
         newRepriceToken: token,
         expiresAt: expiresAt.toISOString(),
       };
@@ -471,14 +525,6 @@ export class FlightRepriceService {
         repriceChange,
       });
     }
-
-    const { token, expiresAt } = repriceTokenService.sign({
-      segments: tokenSegments,
-      passengers: input.passengers,
-      totalAmount: newTotalAmount,
-      isInternational,
-      now,
-    });
 
     return {
       repriceToken: token,

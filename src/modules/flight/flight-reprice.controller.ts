@@ -1,13 +1,9 @@
 import type { Request, Response } from 'express';
 import { sendSuccess } from '../common/apiResponse.js';
+import { resolveRequestLocale } from './flight-common.js';
 import type { MvpFlightPricingConfig } from './flight-pricing.config.js';
 import type { RepriceInput } from './flight-reprice.schema.js';
 import { flightRepriceService } from './flight-reprice.service.js';
-import type { SupportedLocale } from './flight-search.timezone.js';
-
-function resolveRequestLocale(req: Request): SupportedLocale {
-  return req.language?.toLowerCase().startsWith('en') ? 'en' : 'vi';
-}
 
 export class FlightRepriceController {
   private readonly pricingConfig: MvpFlightPricingConfig;

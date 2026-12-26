@@ -1,6 +1,6 @@
 import jwt from 'jsonwebtoken';
 import { describe, expect, it } from 'vitest';
-import { env } from '../../src/config/env.js';
+import { env, parseEnv } from '../../src/config/env.js';
 import { UserRole } from '../../src/database/models/User.model.js';
 import { AppError } from '../../src/modules/common/apiResponse.js';
 import { jwtService } from '../../src/modules/auth/jwt.service.js';
@@ -19,15 +19,33 @@ const signParams = {
   isInternational: true,
 };
 
-function expectAppError(fn: () => unknown, statusCode: number, code: string): void {
+function expectAppError(
+  fn: () => unknown,
+  statusCode: number,
+  code: string,
+): AppError {
   try {
     fn();
     expect.fail('Expected function to throw AppError');
   } catch (error) {
     expect(error).toBeInstanceOf(AppError);
-    expect((error as AppError).statusCode).toBe(statusCode);
-    expect((error as AppError).code).toBe(code);
+    const appError = error as AppError;
+    expect(appError.statusCode).toBe(statusCode);
+    expect(appError.code).toBe(code);
+    return appError;
   }
+}
+
+function buildProdEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return {
+    NODE_ENV: 'production',
+    ENCRYPTION_KEY: 'a'.repeat(64),
+    DB_PASSWORD: 'strong-prod-password',
+    JWT_ACCESS_SECRET: 'prod-access-secret-value-at-least-32-chars',
+    JWT_REFRESH_SECRET: 'prod-refresh-secret-value-at-least-32-chars',
+    FLIGHT_MVP_SERVICE_FEE_VND: '0',
+    ...overrides,
+  };
 }
 
 describe('RepriceTokenService', () => {
@@ -75,32 +93,82 @@ describe('RepriceTokenService', () => {
     expect(payload.isInternational).toBe(true);
   });
 
-  it('rejects a tampered token as UNAUTHORIZED', () => {
+  it('rejects a tampered token with 400 VALIDATION_FAILED on field repriceToken', () => {
     const { token } = tokenService.sign(signParams);
     const tampered = `${token.slice(0, -2)}xx`;
-    expectAppError(() => tokenService.verify(tampered), 401, 'UNAUTHORIZED');
+    const error = expectAppError(
+      () => tokenService.verify(tampered),
+      400,
+      'VALIDATION_FAILED',
+    );
+    expect(error.details?.[0]?.field).toBe('repriceToken');
+    expect(error.details?.[0]?.reason).toContain('không hợp lệ');
   });
 
-  it('rejects an expired token as TOKEN_EXPIRED', () => {
+  it('rejects an expired token with 400 VALIDATION_FAILED on field repriceToken', () => {
     const expiredNow = new Date(Date.now() - (REPRICE_TOKEN_TTL_SECONDS + 5) * 1000);
     const { token } = tokenService.sign({ ...signParams, now: expiredNow });
-    expectAppError(() => tokenService.verify(token), 401, 'TOKEN_EXPIRED');
+    const error = expectAppError(
+      () => tokenService.verify(token),
+      400,
+      'VALIDATION_FAILED',
+    );
+    expect(error.details?.[0]?.field).toBe('repriceToken');
+    expect(error.details?.[0]?.reason).toContain('hết hạn');
   });
 
-  it('rejects an access token and wrong token type as UNAUTHORIZED', () => {
+  it('rejects an access token and wrong token type with 400 VALIDATION_FAILED', () => {
     const accessToken = jwtService.signAccessToken({
       id: 42,
       email: 'member@fbs.local',
       role: UserRole.MEMBER,
     });
-    expectAppError(() => tokenService.verify(accessToken), 401, 'UNAUTHORIZED');
+    const accessError = expectAppError(
+      () => tokenService.verify(accessToken),
+      400,
+      'VALIDATION_FAILED',
+    );
+    expect(accessError.details?.[0]?.field).toBe('repriceToken');
 
     const wrongTypeToken = jwt.sign(
       { type: 'other', flightId: 10, fareClassId: 100, jti: 'x' },
       env.JWT_ACCESS_SECRET,
       { algorithm: 'HS256', expiresIn: 60 },
     );
-    expectAppError(() => tokenService.verify(wrongTypeToken), 401, 'UNAUTHORIZED');
+    const wrongTypeError = expectAppError(
+      () => tokenService.verify(wrongTypeToken),
+      400,
+      'VALIDATION_FAILED',
+    );
+    expect(wrongTypeError.details?.[0]?.field).toBe('repriceToken');
+  });
+
+  it('rejects a token forged with JWT_ACCESS_SECRET and type reprice (key separation)', () => {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const forgedToken = jwt.sign(
+      {
+        type: 'reprice',
+        jti: 'forged-jti',
+        flightId: 10,
+        fareClassId: 100,
+        segments: [{ flightId: 10, fareClassId: 100 }],
+        passengers: { adult: 1, child: 0, infant: 0 },
+        totalAmount: 2030000,
+        isInternational: false,
+        iat: nowSeconds,
+        exp: nowSeconds + 15 * 60,
+      },
+      env.JWT_ACCESS_SECRET,
+      { algorithm: 'HS256' },
+    );
+
+    const error = expectAppError(
+      () => tokenService.verify(forgedToken),
+      400,
+      'VALIDATION_FAILED',
+    );
+    expect(error.details?.[0]?.field).toBe('repriceToken');
+    expect(error.details?.[0]?.reason).toContain('không hợp lệ');
   });
 
   it('rejects an access token verifier from accepting a reprice token', () => {
@@ -108,8 +176,60 @@ describe('RepriceTokenService', () => {
     expectAppError(() => jwtService.verifyAccessToken(token), 401, 'UNAUTHORIZED');
   });
 
-  it('throws RangeError for missing segments or invalid totalAmount', () => {
+  it('throws RangeError for invalid sign inputs (segments, passengers, totalAmount)', () => {
     expect(() => tokenService.sign({ ...signParams, segments: [] })).toThrow(RangeError);
+    expect(() =>
+      tokenService.sign({
+        ...signParams,
+        segments: Array.from({ length: 6 }, (_, index) => ({
+          flightId: index + 1,
+          fareClassId: index + 100,
+        })),
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      tokenService.sign({
+        ...signParams,
+        passengers: { adult: 1, child: 0, infant: 2 },
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      tokenService.sign({
+        ...signParams,
+        passengers: { adult: 6, child: 4, infant: 0 },
+      }),
+    ).toThrow(RangeError);
     expect(() => tokenService.sign({ ...signParams, totalAmount: -1 })).toThrow(RangeError);
+  });
+
+  it('validates optional JWT_REPRICE_SECRET configuration', () => {
+    expect(parseEnv({ NODE_ENV: 'test' }).JWT_REPRICE_SECRET).toBeUndefined();
+    expect(() =>
+      parseEnv({ NODE_ENV: 'test', JWT_REPRICE_SECRET: 'too-short' }),
+    ).toThrow(/JWT_REPRICE_SECRET/);
+
+    const validSecret = 'reprice-secret-value-with-at-least-32-chars';
+    const parsedProd = parseEnv(
+      buildProdEnv({ JWT_REPRICE_SECRET: validSecret }),
+    );
+    expect(parsedProd.JWT_REPRICE_SECRET).toBe(validSecret);
+
+    expect(() =>
+      parseEnv(buildProdEnv({ JWT_REPRICE_SECRET: 'short-but-16plus' })),
+    ).toThrow(/JWT_REPRICE_SECRET/);
+    expect(() =>
+      parseEnv(
+        buildProdEnv({
+          JWT_REPRICE_SECRET: 'prod-access-secret-value-at-least-32-chars',
+        }),
+      ),
+    ).toThrow(/JWT_REPRICE_SECRET/);
+    expect(() =>
+      parseEnv(
+        buildProdEnv({
+          JWT_REPRICE_SECRET: 'prod-refresh-secret-value-at-least-32-chars',
+        }),
+      ),
+    ).toThrow(/JWT_REPRICE_SECRET/);
   });
 });
