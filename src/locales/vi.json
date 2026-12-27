@@ -11,6 +11,23 @@
     "resetPasswordSuccess": "Đặt lại mật khẩu thành công."
   },
   "flight": {
+    "fareRules": {
+      "baggageTitle": "Hành lý",
+      "refundTitle": "Hoàn vé",
+      "exchangeTitle": "Đổi vé",
+      "carryOn": "Hành lý xách tay tối đa {{kg}} kg.",
+      "checked": "Hành lý ký gửi tối đa {{kg}} kg.",
+      "noCarryOn": "Không bao gồm hành lý xách tay.",
+      "noChecked": "Không bao gồm hành lý ký gửi.",
+      "refundDisallowed": "Hạng vé này không hỗ trợ hoàn vé tự nguyện.",
+      "refundFree": "Hãng không thu phí hoàn vé ở cả hai mốc thời gian.",
+      "refundWithFee": "Phí hoàn vé của hãng là {{fee}} khi hoàn trước giờ khởi hành trên 24 giờ hoặc trong vòng 24 giờ.",
+      "serviceFeeVoluntary": "Phí dịch vụ hệ thống không được hoàn khi hoàn vé tự nguyện. Quy định này không áp dụng khi có gián đoạn chuyến bay đủ điều kiện (IROPS).",
+      "exchangeDisallowed": "Hạng vé này không hỗ trợ đổi vé tự nguyện.",
+      "exchangeFree": "Không mất phí đổi vé nếu đổi trước giờ khởi hành ít nhất {{hours}} giờ.",
+      "exchangeWithFee": "Phí đổi vé là {{fee}} nếu đổi trước giờ khởi hành ít nhất {{hours}} giờ.",
+      "positiveFareDifference": "Nếu giá vé mới cao hơn, bạn phải trả phần chênh lệch. Nếu giá vé mới thấp hơn, phần chênh lệch không được hoàn."
+    },
     "durationDisplay": "{{hours}}g {{minutes}}p",
     "stopDirect": "Bay thẳng",
     "highlights": {

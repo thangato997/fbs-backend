@@ -6,6 +6,8 @@ import {
   getDefaultMvpPricingConfig,
   type MvpFlightPricingConfig,
 } from './flight-pricing.config.js';
+import { flightFareRulesController } from './flight-fare-rules.controller.js';
+import { fareRulesParamsSchema, fareRulesQuerySchema } from './flight-fare-rules.schema.js';
 import { FlightRepriceController } from './flight-reprice.controller.js';
 import { flightRepriceSchema } from './flight-reprice.schema.js';
 import { FlightSearchController } from './flight-search.controller.js';
@@ -33,6 +35,12 @@ export function createFlightRouter(options?: CreateFlightRouterOptions): Router 
     '/reprice',
     validate({ body: flightRepriceSchema }),
     asyncHandler((req, res) => repriceController.reprice(req, res)),
+  );
+
+  router.get(
+    '/:flightId?/fare-rules',
+    validate({ params: fareRulesParamsSchema, query: fareRulesQuerySchema }),
+    asyncHandler(flightFareRulesController),
   );
 
   return router;

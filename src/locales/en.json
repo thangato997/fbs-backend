@@ -11,6 +11,23 @@
     "resetPasswordSuccess": "Password reset successfully."
   },
   "flight": {
+    "fareRules": {
+      "baggageTitle": "Baggage",
+      "refundTitle": "Refunds",
+      "exchangeTitle": "Exchanges",
+      "carryOn": "Carry-on allowance: {{kg}} kg.",
+      "checked": "Checked baggage allowance: {{kg}} kg.",
+      "noCarryOn": "No carry-on baggage included.",
+      "noChecked": "No checked baggage included.",
+      "refundDisallowed": "Voluntary refunds are unavailable for this fare.",
+      "refundFree": "No airline refund fee applies in either 24-hour band.",
+      "refundWithFee": "The airline refund fee is {{fee}}, both more than 24 hours before departure and within 24 hours of departure.",
+      "serviceFeeVoluntary": "The system service fee is non-refundable for voluntary refunds. This restriction does not apply during qualifying flight disruptions (IROPS).",
+      "exchangeDisallowed": "Voluntary exchanges are unavailable for this fare.",
+      "exchangeFree": "No exchange fee applies when you change at least {{hours}} hours before departure.",
+      "exchangeWithFee": "The exchange fee is {{fee}} when you change at least {{hours}} hours before departure.",
+      "positiveFareDifference": "You pay the difference if the new fare is higher. There is no refund if the new fare is lower."
+    },
     "durationDisplay": "{{hours}}h {{minutes}}m",
     "stopDirect": "Direct",
     "highlights": {
