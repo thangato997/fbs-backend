@@ -190,6 +190,15 @@ describe('RepriceTokenService', () => {
     expect(() =>
       tokenService.sign({
         ...signParams,
+        segments: [
+          { flightId: 10, fareClassId: 100 },
+          { flightId: 10, fareClassId: 101 },
+        ],
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      tokenService.sign({
+        ...signParams,
         passengers: { adult: 1, child: 0, infant: 2 },
       }),
     ).toThrow(RangeError);
@@ -204,6 +213,8 @@ describe('RepriceTokenService', () => {
 
   it('validates optional JWT_REPRICE_SECRET configuration', () => {
     expect(parseEnv({ NODE_ENV: 'test' }).JWT_REPRICE_SECRET).toBeUndefined();
+    expect(parseEnv({ NODE_ENV: 'test', JWT_REPRICE_SECRET: '' }).JWT_REPRICE_SECRET).toBeUndefined();
+    expect(parseEnv({ NODE_ENV: 'test', JWT_REPRICE_SECRET: '   ' }).JWT_REPRICE_SECRET).toBeUndefined();
     expect(() =>
       parseEnv({ NODE_ENV: 'test', JWT_REPRICE_SECRET: 'too-short' }),
     ).toThrow(/JWT_REPRICE_SECRET/);

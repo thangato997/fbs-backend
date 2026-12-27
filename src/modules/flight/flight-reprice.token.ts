@@ -76,14 +76,23 @@ function isSegmentList(value: unknown): value is RepriceTokenSegment[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_REPRICE_SEGMENTS) {
     return false;
   }
+  const seenFlightIds = new Set<number>();
   return value.every((item: unknown) => {
     if (!item || typeof item !== 'object') {
       return false;
     }
     const segment = item as Record<string, unknown>;
-    return (
-      isPositiveSafeInteger(segment.flightId) && isPositiveSafeInteger(segment.fareClassId)
-    );
+    if (
+      !isPositiveSafeInteger(segment.flightId) ||
+      !isPositiveSafeInteger(segment.fareClassId)
+    ) {
+      return false;
+    }
+    if (seenFlightIds.has(segment.flightId)) {
+      return false;
+    }
+    seenFlightIds.add(segment.flightId);
+    return true;
   });
 }
 

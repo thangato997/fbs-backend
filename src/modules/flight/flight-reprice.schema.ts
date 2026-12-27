@@ -11,7 +11,7 @@ export const repriceSelectedSegmentSchema = z.object({
   fareClassId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   quotedTotalAmount: z
     .number()
-    .finite()
+    .int()
     .nonnegative()
     .max(Number.MAX_SAFE_INTEGER),
 });
