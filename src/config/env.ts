@@ -38,7 +38,10 @@ const envSchema = z
       .default(DEV_DEFAULT_ENCRYPTION_KEY),
     JWT_ACCESS_SECRET: z.string().min(16).default(DEV_DEFAULT_JWT_ACCESS_SECRET),
     JWT_REFRESH_SECRET: z.string().min(16).default(DEV_DEFAULT_JWT_REFRESH_SECRET),
-    JWT_REPRICE_SECRET: z.string().min(16).optional(),
+    JWT_REPRICE_SECRET: z.preprocess(
+      (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+      z.string().min(16).optional(),
+    ),
     JWT_ACCESS_EXPIRES_IN: z.coerce.number().int().min(60).default(3600),
     JWT_REFRESH_EXPIRES_IN: z.coerce.number().int().min(300).default(604800),
     BCRYPT_ROUNDS: z.coerce.number().int().min(4).max(15).default(10),

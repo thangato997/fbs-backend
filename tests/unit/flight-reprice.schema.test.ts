@@ -82,14 +82,21 @@ describe('flightRepriceSchema', () => {
     }
   });
 
-  it('bounds quotedTotalAmount by MAX_SAFE_INTEGER and the safe sum across segments', () => {
-    const decimalQuoted = flightRepriceSchema.parse({
+  it('rejects fractional quotedTotalAmount and bounds it by MAX_SAFE_INTEGER and the safe sum across segments', () => {
+    const decimalQuoted = flightRepriceSchema.safeParse({
       selectedSegments: [
         { flightId: 10, fareClassId: 100, quotedTotalAmount: 2030000.4 },
       ],
       passengers: { adult: 1 },
     });
-    expect(decimalQuoted.selectedSegments[0]?.quotedTotalAmount).toBe(2030000.4);
+    expect(decimalQuoted.success).toBe(false);
+    if (!decimalQuoted.success) {
+      expect(decimalQuoted.error.issues[0]?.path).toEqual([
+        'selectedSegments',
+        0,
+        'quotedTotalAmount',
+      ]);
+    }
 
     const maxQuoted = flightRepriceSchema.parse({
       selectedSegments: [

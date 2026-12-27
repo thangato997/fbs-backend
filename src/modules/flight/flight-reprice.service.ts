@@ -510,11 +510,13 @@ export class FlightRepriceService {
     });
 
     if (priceChanged) {
-      const oldTotalAmount = toVndNumber(quotedTotalDecimal);
+      const oldTotalAmount = quotedTotalDecimal.isInteger()
+        ? toVndNumber(quotedTotalDecimal)
+        : quotedTotalDecimal.toNumber();
       const repriceChange: RepriceChange = {
         oldTotalAmount,
         newTotalAmount,
-        priceDifference: newTotalAmount - oldTotalAmount,
+        priceDifference: new Decimal(newTotalAmount).minus(quotedTotalDecimal).toNumber(),
         newRepriceToken: token,
         expiresAt: expiresAt.toISOString(),
       };

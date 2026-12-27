@@ -600,7 +600,7 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
     });
   });
 
-  it('rejects a fractional quotedTotalAmount mismatch instead of rounding it to 200 OK', async () => {
+  it('rejects a fractional quotedTotalAmount with 400 VALIDATION_FAILED', async () => {
     const app = buildApp('0');
     mockFlights([makeFlight({})]);
 
@@ -612,20 +612,17 @@ describe('POST /api/v1/public/flights/reprice (BE-09)', () => {
         ],
         passengers: { adult: 1, child: 0, infant: 0 },
       })
-      .expect(409);
+      .expect(400);
 
     expect(res.body).toMatchObject({
       success: false,
       error: {
-        code: 'PRICE_CHANGED',
-        repriceChange: {
-          newTotalAmount: 2030000,
-          newRepriceToken: expect.any(String),
-        },
+        code: 'VALIDATION_FAILED',
+        details: expect.arrayContaining([
+          expect.objectContaining({ field: 'selectedSegments.0.quotedTotalAmount' }),
+        ]),
       },
     });
-    const decoded = jwt.decode(res.body.error.repriceChange.newRepriceToken) as RepriceTokenPayload;
-    expect(decoded.totalAmount).toBe(2030000);
   });
 
   it('returns 400 VALIDATION_FAILED for malformed request bodies', async () => {
