@@ -38,7 +38,7 @@ export function createFlightRouter(options?: CreateFlightRouterOptions): Router 
   );
 
   router.get(
-    '/:flightId?/fare-rules',
+    '/:flightId/fare-rules',
     validate({ params: fareRulesParamsSchema, query: fareRulesQuerySchema }),
     asyncHandler(flightFareRulesController),
   );

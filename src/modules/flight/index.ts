@@ -1,4 +1,13 @@
 export { airportRouter } from './airport.routes.js';
+export type { FareRulesParams, FareRulesQuery } from './flight-fare-rules.schema.js';
+export {
+  type FareRulesBaggageDto,
+  type FareRulesDataDto,
+  type FareRulesExchangePolicyDto,
+  type FareRulesLocalizedSectionDto,
+  type FareRulesRefundPolicyDto,
+  getFlightFareRules,
+} from './flight-fare-rules.service.js';
 export type { MvpFlightPricingConfig } from './flight-pricing.config.js';
 export type {
   RepriceDataDto,
