@@ -1,4 +1,5 @@
 import { literal, Op, QueryTypes, where, type Transaction, type WhereOptions } from 'sequelize';
+import { toSafeId } from '../dto.js';
 import {
   AncillaryType,
   Booking,
@@ -29,6 +30,11 @@ export interface MemberBookingTabCounts {
   UPCOMING: number;
   COMPLETED: number;
   CANCELLED: number;
+}
+
+export interface ExpiredBookingCandidate {
+  id: number;
+  ttlExpiresAt: Date;
 }
 
 function sqlStatusList(statuses: BookingStatus[]): string {
@@ -178,7 +184,8 @@ export class BookingRepository extends BaseRepository<Booking> {
     now: Date,
     limit: number,
     transaction: Transaction,
-  ): Promise<Booking[]> {
+    cursor?: ExpiredBookingCandidate,
+  ): Promise<ExpiredBookingCandidate[]> {
     if (!Number.isInteger(limit) || limit < 1) {
       throw new RangeError(`Batch limit must be a positive integer, got: ${limit}`);
     }
@@ -189,12 +196,19 @@ export class BookingRepository extends BaseRepository<Booking> {
 
     // Sequelize v6 MysqlDialect does not set supports.skipLocked, so findAll({ skipLocked: true })
     // silently emits plain FOR UPDATE. Explicit SQL enforces MySQL 8.0 FOR UPDATE SKIP LOCKED.
-    return sequelize.query<Booking>(
-      `SELECT id
+    // Compares against :now (UTC app clock, matching BE-10 ttlExpiresAt calculation) for parity
+    // and deterministic tests; InnoDB appends PK `id` to idx_bookings_status_ttl so the keyset
+    // cursor `(ttl_expires_at, id)` stays index-ordered and skips poison-pill rows.
+    const cursorClause = cursor
+      ? 'AND (ttl_expires_at, id) > (:cursorTtl, :cursorId)'
+      : '';
+    const rows = await sequelize.query<{ id: number | string; ttl_expires_at: Date | string }>(
+      `SELECT id, ttl_expires_at
        FROM bookings
        WHERE status = :status
          AND ttl_expires_at < :now
-       ORDER BY ttl_expires_at ASC
+         ${cursorClause}
+       ORDER BY ttl_expires_at ASC, id ASC
        LIMIT :limit
        FOR UPDATE SKIP LOCKED`,
       {
@@ -202,13 +216,17 @@ export class BookingRepository extends BaseRepository<Booking> {
           status: BookingStatus.PENDING_PAYMENT,
           now,
           limit,
+          ...(cursor ? { cursorTtl: cursor.ttlExpiresAt, cursorId: cursor.id } : {}),
         },
-        model: Booking,
-        mapToModel: true,
         type: QueryTypes.SELECT,
         transaction,
       },
     );
+    return rows.map((row) => ({
+      id: toSafeId(row.id),
+      ttlExpiresAt:
+        row.ttl_expires_at instanceof Date ? row.ttl_expires_at : new Date(row.ttl_expires_at),
+    }));
   }
 
   async countMemberBookingTabs(userId: number, now: Date): Promise<MemberBookingTabCounts> {

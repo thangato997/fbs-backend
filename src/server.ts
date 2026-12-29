@@ -15,7 +15,27 @@ const server = app.listen(env.PORT, () => {
   bookingExpirationJob.start();
 });
 
+const SHUTDOWN_TIMEOUT_MS = 10_000;
 let isShuttingDown = false;
+
+async function cleanupResources(stopJobResult: Promise<unknown>): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  const stopError = await stopJobResult;
+  if (stopError !== null) {
+    errors.push(stopError);
+  }
+  try {
+    await closeDatabase();
+  } catch (err) {
+    errors.push(err);
+  }
+  try {
+    await closeRedis();
+  } catch (err) {
+    errors.push(err);
+  }
+  return errors;
+}
 
 function shutdown(signal: string): void {
   if (isShuttingDown) {
@@ -24,21 +44,37 @@ function shutdown(signal: string): void {
   }
   isShuttingDown = true;
   logger.info({ signal }, 'Received shutdown signal, closing HTTP server...');
+
+  const forceExitTimer = setTimeout(() => {
+    logger.error({ signal, timeoutMs: SHUTDOWN_TIMEOUT_MS }, 'Graceful shutdown timed out, forcing exit');
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+  forceExitTimer.unref();
+
+  // Stop scheduling new ticks immediately so keep-alive draining cannot trigger another run.
+  const stopJobResult = bookingExpirationJob.stop().then(
+    () => null,
+    (error: unknown) => error,
+  );
+
   server.close(async (err) => {
+    let exitCode = 0;
     if (err) {
       logger.error({ err }, 'Error while closing HTTP server');
-      process.exit(1);
+      exitCode = 1;
     }
-    try {
-      await bookingExpirationJob.stop();
-      await closeDatabase();
-      await closeRedis();
-    } catch (closeErr) {
-      logger.error({ err: closeErr }, 'Error during resource shutdown');
-      process.exit(1);
+    const cleanupErrors = await cleanupResources(stopJobResult);
+    clearTimeout(forceExitTimer);
+    if (cleanupErrors.length > 0) {
+      for (const closeErr of cleanupErrors) {
+        logger.error({ err: closeErr }, 'Error during resource shutdown');
+      }
+      exitCode = 1;
     }
-    logger.info('HTTP server closed gracefully');
-    process.exit(0);
+    if (exitCode === 0) {
+      logger.info('HTTP server closed gracefully');
+    }
+    process.exit(exitCode);
   });
 }
 

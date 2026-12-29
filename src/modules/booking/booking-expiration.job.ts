@@ -12,6 +12,7 @@ import {
   bookingSegmentRepository,
   BookingStatus,
   type BookingSegment,
+  type ExpiredBookingCandidate,
   flightFareClassRepository,
   PassengerType,
   promotionRepository,
@@ -173,11 +174,7 @@ export class BookingExpirationJob {
       return this.inFlight ?? Promise.resolve();
     }
     const run = this.runOnce()
-      .then((result) => {
-        if (result.expiredCount > 0 || result.failedCount > 0) {
-          logger.info(result, 'Booking expiration scheduled run finished');
-        }
-      })
+      .then(() => undefined)
       .catch((error: unknown) => {
         logger.error({ err: error }, 'Booking expiration scheduled run failed');
       })
@@ -202,50 +199,43 @@ export class BookingExpirationJob {
     let expiredCount = 0;
     let failedCount = 0;
     const seenBookingIds = new Set<number>();
+    let cursor: ExpiredBookingCandidate | undefined;
 
     while (!this.stopping && !this.isLockBudgetExceeded(lockAcquiredAtMs)) {
       const candidates = await sequelize.transaction(
         { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
-        (transaction) => bookingRepository.findExpiredPendingForUpdate(now, this.batchSize, transaction),
+        (transaction) =>
+          bookingRepository.findExpiredPendingForUpdate(now, this.batchSize, transaction, cursor),
       );
       if (candidates.length === 0) {
         break;
       }
 
-      let batchHadFailure = false;
-      let batchExpiredCount = 0;
       let newCandidatesInBatch = 0;
 
       for (const candidate of candidates) {
         if (this.stopping || this.isLockBudgetExceeded(lockAcquiredAtMs)) {
           break;
         }
-        const bookingId = toSafeId(candidate.id);
-        if (seenBookingIds.has(bookingId)) {
+        if (seenBookingIds.has(candidate.id)) {
           continue;
         }
-        seenBookingIds.add(bookingId);
+        seenBookingIds.add(candidate.id);
         newCandidatesInBatch += 1;
 
         try {
-          const expired = await this.expireBooking(bookingId, now);
+          const expired = await this.expireBooking(candidate.id, now);
           if (expired) {
             expiredCount += 1;
-            batchExpiredCount += 1;
           }
         } catch (error) {
           failedCount += 1;
-          batchHadFailure = true;
-          logger.error({ err: error, bookingId }, 'Failed to expire overdue booking');
+          logger.error({ err: error, bookingId: candidate.id }, 'Failed to expire overdue booking');
         }
       }
 
-      if (
-        batchHadFailure ||
-        batchExpiredCount === 0 ||
-        newCandidatesInBatch === 0 ||
-        candidates.length < this.batchSize
-      ) {
+      cursor = candidates[candidates.length - 1];
+      if (newCandidatesInBatch === 0 || candidates.length < this.batchSize) {
         break;
       }
     }

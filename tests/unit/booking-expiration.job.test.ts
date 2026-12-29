@@ -112,7 +112,7 @@ function setupExpirationScenario(options: { promotionId?: number | null } = {}) 
   ];
 
   vi.spyOn(bookingRepository, 'findExpiredPendingForUpdate')
-    .mockResolvedValueOnce([booking as never])
+    .mockResolvedValueOnce([{ id: booking.id, ttlExpiresAt: booking.ttlExpiresAt }])
     .mockResolvedValue([]);
   vi.spyOn(bookingRepository, 'findByIdForUpdate').mockResolvedValue(booking as never);
   vi.spyOn(bookingRepository, 'updateWhere').mockResolvedValue(1);
@@ -348,12 +348,13 @@ describe('BookingExpirationJob (BE-11)', () => {
   });
 
   it('breaks cleanly without looping when a full batch makes no progress (e.g. rows skipped via SKIP LOCKED)', async () => {
+    const ttlExpiresAt = new Date('2027-02-20T00:15:00.000Z');
     redisSetMock.mockResolvedValue('OK');
     redisEvalMock.mockResolvedValue(1);
     mockTransactions();
     const findExpiredSpy = vi
       .spyOn(bookingRepository, 'findExpiredPendingForUpdate')
-      .mockResolvedValue([{ id: 90012 } as never]);
+      .mockResolvedValue([{ id: 90012, ttlExpiresAt }]);
     const findByIdSpy = vi
       .spyOn(bookingRepository, 'findByIdForUpdate')
       .mockResolvedValue(null);
@@ -362,19 +363,25 @@ describe('BookingExpirationJob (BE-11)', () => {
     const result = await job.runOnce();
 
     expect(result).toEqual({ lockAcquired: true, expiredCount: 0, failedCount: 0 });
-    expect(findExpiredSpy).toHaveBeenCalledTimes(1);
+    expect(findExpiredSpy).toHaveBeenCalledTimes(2);
+    expect(findExpiredSpy).toHaveBeenNthCalledWith(1, FIXED_NOW, 1, TRANSACTION, undefined);
+    expect(findExpiredSpy).toHaveBeenNthCalledWith(2, FIXED_NOW, 1, TRANSACTION, {
+      id: 90012,
+      ttlExpiresAt,
+    });
     expect(findByIdSpy).toHaveBeenCalledWith(90012, TRANSACTION, { skipLocked: true });
     expect(redisEvalMock).toHaveBeenCalledTimes(1);
   });
 
   it('stops processing remaining bookings in a batch when stop() is called during an active run', async () => {
+    const ttlExpiresAt = new Date('2027-02-20T00:15:00.000Z');
     redisSetMock.mockResolvedValue('OK');
     redisEvalMock.mockResolvedValue(1);
     mockTransactions();
     setupExpirationScenario();
     vi.spyOn(bookingRepository, 'findExpiredPendingForUpdate').mockResolvedValueOnce([
-      { id: 90012 } as never,
-      { id: 90013 } as never,
+      { id: 90012, ttlExpiresAt },
+      { id: 90013, ttlExpiresAt },
     ]);
     const job = new BookingExpirationJob({ batchSize: 2, clock: () => FIXED_NOW });
     let resolveFirstLockEntered: (() => void) | undefined;
@@ -422,7 +429,7 @@ describe('BookingExpirationJob (BE-11)', () => {
 
     const findExpiredSpy = vi
       .spyOn(bookingRepository, 'findExpiredPendingForUpdate')
-      .mockResolvedValue([{ id: 90012 } as never]);
+      .mockResolvedValue([{ id: 90012, ttlExpiresAt: new Date('2027-02-20T00:15:00.000Z') }]);
     const job = new BookingExpirationJob({
       batchSize: 1,
       lockTtlMs: 1000,
@@ -434,6 +441,171 @@ describe('BookingExpirationJob (BE-11)', () => {
     expect(result).toEqual({ lockAcquired: true, expiredCount: 1, failedCount: 0 });
     expect(findExpiredSpy).toHaveBeenCalledTimes(1);
     expect(redisEvalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('continues across multiple batches using keyset cursor even when an earlier booking fails (poison-pill)', async () => {
+    const ttl1 = new Date('2027-02-20T00:10:00.000Z');
+    const ttl2 = new Date('2027-02-20T00:12:00.000Z');
+    const ttl3 = new Date('2027-02-20T00:14:00.000Z');
+    redisSetMock.mockResolvedValue('OK');
+    redisEvalMock.mockResolvedValue(1);
+    mockTransactions();
+    setupExpirationScenario();
+
+    const findExpiredSpy = vi
+      .spyOn(bookingRepository, 'findExpiredPendingForUpdate')
+      .mockReset()
+      .mockResolvedValueOnce([
+        { id: 90001, ttlExpiresAt: ttl1 },
+        { id: 90002, ttlExpiresAt: ttl2 },
+      ])
+      .mockResolvedValueOnce([{ id: 90003, ttlExpiresAt: ttl3 }]);
+
+    vi.spyOn(bookingRepository, 'findByIdForUpdate').mockImplementation(async (id) => ({
+      id,
+      bookingCode: `PNR${id}`,
+      status: BookingStatus.PENDING_PAYMENT,
+      ttlExpiresAt: id === 90001 ? ttl1 : id === 90002 ? ttl2 : ttl3,
+      promotionId: null,
+    } as never));
+    vi.spyOn(bookingSegmentRepository, 'findByBookingId').mockImplementation(async (bookingId) => {
+      if (bookingId === 90001) {
+        throw new Error('poison-pill failure on booking 90001');
+      }
+      return [{ id: 13, bookingId, flightId: 10, fareClassId: 100, segmentOrder: 1 }] as never;
+    });
+    vi.spyOn(flightFareClassRepository, 'incrementSeatsAvailable').mockResolvedValue(true);
+
+    const job = new BookingExpirationJob({ batchSize: 2, clock: () => FIXED_NOW });
+    const result = await job.runOnce();
+
+    expect(result).toEqual({ lockAcquired: true, expiredCount: 2, failedCount: 1 });
+    expect(findExpiredSpy).toHaveBeenCalledTimes(2);
+    expect(findExpiredSpy).toHaveBeenNthCalledWith(1, FIXED_NOW, 2, TRANSACTION, undefined);
+    expect(findExpiredSpy).toHaveBeenNthCalledWith(2, FIXED_NOW, 2, TRANSACTION, {
+      id: 90002,
+      ttlExpiresAt: ttl2,
+    });
+    expect(redisEvalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not expire a booking whose ttlExpiresAt equals now (strict less-than boundary)', async () => {
+    redisSetMock.mockResolvedValue('OK');
+    redisEvalMock.mockResolvedValue(1);
+    mockTransactions();
+    const { booking } = setupExpirationScenario();
+    vi.spyOn(bookingRepository, 'findExpiredPendingForUpdate')
+      .mockReset()
+      .mockResolvedValueOnce([{ id: booking.id, ttlExpiresAt: FIXED_NOW }])
+      .mockResolvedValue([]);
+    vi.mocked(bookingRepository.findByIdForUpdate).mockResolvedValue({
+      ...booking,
+      ttlExpiresAt: FIXED_NOW,
+    } as never);
+    const job = new BookingExpirationJob({ clock: () => FIXED_NOW });
+
+    const result = await job.runOnce();
+
+    expect(result).toEqual({ lockAcquired: true, expiredCount: 0, failedCount: 0 });
+    expect(bookingRepository.updateWhere).not.toHaveBeenCalled();
+    expect(flightFareClassRepository.incrementSeatsAvailable).not.toHaveBeenCalled();
+    expect(seatInventoryRepository.releaseLockedSeat).not.toHaveBeenCalled();
+    expect(promotionRepository.decrementUsedCountAtomic).not.toHaveBeenCalled();
+    expect(auditLogRepository.append).not.toHaveBeenCalled();
+    expect(redisEvalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips the cycle safely when redis.set throws during lock acquisition', async () => {
+    redisSetMock.mockRejectedValue(new Error('Redis connection refused'));
+    const transactionSpy = vi.spyOn(sequelize, 'transaction');
+    const job = new BookingExpirationJob({ clock: () => FIXED_NOW });
+
+    const result = await job.runOnce();
+
+    expect(result).toEqual({ lockAcquired: false, expiredCount: 0, failedCount: 0 });
+    expect(transactionSpy).not.toHaveBeenCalled();
+    expect(redisEvalMock).not.toHaveBeenCalled();
+  });
+
+  it('returns the cycle result without throwing when redis.eval fails during lock release', async () => {
+    redisSetMock.mockResolvedValue('OK');
+    redisEvalMock.mockRejectedValue(new Error('Redis eval timeout'));
+    mockTransactions();
+    setupExpirationScenario();
+    const job = new BookingExpirationJob({ clock: () => FIXED_NOW });
+
+    const result = await job.runOnce();
+
+    expect(result).toEqual({ lockAcquired: true, expiredCount: 1, failedCount: 0 });
+    expect(redisEvalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips malformed SEAT ancillaries and missing seat inventory rows without failing expiration', async () => {
+    redisSetMock.mockResolvedValue('OK');
+    redisEvalMock.mockResolvedValue(1);
+    mockTransactions();
+    setupExpirationScenario();
+    vi.mocked(bookingAncillaryRepository.findSeatAncillariesByBookingSegmentIds).mockResolvedValue([
+      {
+        id: 601,
+        bookingSegmentId: 13,
+        ancillaryType: AncillaryType.SEAT,
+        ancillaryCode: 'SEAT',
+        amount: '0.00',
+        details: '{not-valid-json',
+      },
+      {
+        id: 602,
+        bookingSegmentId: 13,
+        ancillaryType: AncillaryType.SEAT,
+        ancillaryCode: 'SEAT',
+        amount: '0.00',
+        details: { seatNumber: '   ' },
+      },
+      {
+        id: 603,
+        bookingSegmentId: 13,
+        ancillaryType: AncillaryType.SEAT,
+        ancillaryCode: 'SEAT',
+        amount: '0.00',
+        details: null,
+      },
+      {
+        id: 604,
+        bookingSegmentId: 13,
+        ancillaryType: AncillaryType.SEAT,
+        ancillaryCode: 'SEAT',
+        amount: '0.00',
+        details: { seatNumber: '99z' },
+      },
+      {
+        id: 605,
+        bookingSegmentId: 11,
+        ancillaryType: AncillaryType.SEAT,
+        ancillaryCode: 'SEAT',
+        amount: '0.00',
+        details: { seatNumber: '3a' },
+      },
+    ] as never);
+    vi.mocked(seatInventoryRepository.findByFlightSeatPairs).mockResolvedValue([
+      { id: 82, flightId: 20, seatNumber: '3A', status: SeatStatus.LOCKED },
+    ] as never);
+
+    const job = new BookingExpirationJob({ clock: () => FIXED_NOW });
+    const result = await job.runOnce();
+
+    expect(result).toEqual({ lockAcquired: true, expiredCount: 1, failedCount: 0 });
+    expect(seatInventoryRepository.findByFlightSeatPairs).toHaveBeenCalledWith(
+      [
+        { flightId: 10, seatNumber: '99Z' },
+        { flightId: 20, seatNumber: '3A' },
+      ],
+      { transaction: TRANSACTION },
+    );
+    expect(vi.mocked(seatInventoryRepository.releaseLockedSeat).mock.calls).toEqual([
+      [82, TRANSACTION],
+    ]);
+    expect(auditLogRepository.append).toHaveBeenCalledTimes(1);
   });
 
   it('validates constructor batchSize and lockTtlMs options', () => {
