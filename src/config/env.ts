@@ -23,6 +23,15 @@ const envSchema = z
     DB_NAME: z.string().default('fbs_db'),
     DB_USER: z.string().default('fbs_user'),
     DB_PASSWORD: z.string().default('fbs_pass'),
+    DB_ALLOW_PUBLIC_KEY_RETRIEVAL: z.preprocess(
+      (val) => {
+        if (val === undefined || (typeof val === 'string' && val.trim() === '')) return undefined;
+        if (val === true || val === 'true') return true;
+        if (val === false || val === 'false') return false;
+        return val;
+      },
+      z.boolean().optional(),
+    ),
     REDIS_HOST: z.string().default('localhost'),
     REDIS_PORT: z.coerce.number().int().min(1).max(65535).default(6379),
     REDIS_PASSWORD: z.string().default(''),

@@ -79,7 +79,7 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-fbs_pass}
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_PASSWORD: ""
       MAILPIT_HOST: mailpit
       MAILPIT_SMTP_PORT: 1025
       RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}

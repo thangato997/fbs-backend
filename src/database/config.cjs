@@ -3,6 +3,10 @@ const dotenv = require('dotenv');
 dotenv.config({ quiet: true });
 
 const isProduction = process.env.NODE_ENV === 'production';
+const allowPublicKeyRetrieval =
+  process.env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL !== undefined
+    ? process.env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL === 'true'
+    : !isProduction;
 
 if (isProduction && (!process.env.DB_PASSWORD || process.env.DB_PASSWORD === 'fbs_pass')) {
   throw new Error('Production database configuration requires an explicit non-default DB_PASSWORD');
@@ -19,6 +23,7 @@ const baseConfig = {
   dialectOptions: {
     decimalNumbers: false,
     dateStrings: false,
+    ...(allowPublicKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
   },
   define: {
     charset: 'utf8mb4',

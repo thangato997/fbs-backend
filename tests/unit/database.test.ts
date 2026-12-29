@@ -164,6 +164,14 @@ describe('parseEnv production fail-fast guardrails', () => {
     expect(parsed.NODE_ENV).toBe('production');
     expect(parsed.DB_PASSWORD).toBe('strong-prod-password');
     expect(parsed.FLIGHT_MVP_SERVICE_FEE_VND).toBe('0');
+    expect(parsed.DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBeUndefined();
+  });
+
+  it('parses DB_ALLOW_PUBLIC_KEY_RETRIEVAL boolean strings and rejects invalid values', () => {
+    expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBe(true);
+    expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'false' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBe(false);
+    expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: '  ' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBeUndefined();
+    expect(() => parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'yes' })).toThrow(/DB_ALLOW_PUBLIC_KEY_RETRIEVAL/);
   });
 });
 

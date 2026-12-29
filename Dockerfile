@@ -1,11 +1,9 @@
-# Stage 1: Install production dependencies + sequelize-cli (pinned to match package.json)
+# Stage 1: Install production dependencies strictly from package-lock.json
 FROM node:26-alpine AS prod-deps
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev \
-  && npm install --no-save --no-audit --no-fund sequelize-cli@6.6.5 \
-  && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force
 
 # Stage 2: Build TypeScript source
 FROM node:26-alpine AS builder
@@ -32,8 +30,8 @@ COPY --chown=node:node src/locales ./src/locales
 COPY --chown=node:node src/database/config.cjs ./src/database/config.cjs
 COPY --chown=node:node src/database/migrations ./src/database/migrations
 COPY --chown=node:node docs ./docs
-COPY --chown=node:node docker-entrypoint.sh ./docker-entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh
+COPY --chown=node:node --chmod=755 docker-entrypoint.sh ./docker-entrypoint.sh
+RUN mkdir -p /app/storage && chown node:node /app/storage
 
 USER node
 
