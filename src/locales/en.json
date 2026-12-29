@@ -66,8 +66,15 @@
       "segmentsMismatchToken": "The flight segments do not match the reprice token.",
       "passengerCountMismatchToken": "The passenger counts do not match the reprice token.",
       "sessionIdRequired": "A sessionId is required when selecting seats.",
+      "sessionIdInvalid": "The X-Session-Id header is invalid (maximum 64 characters).",
       "seatFlightNotInBooking": "The selected seat does not belong to a flight in this booking.",
-      "seatPassengerNotFound": "The selected seat references a passenger that is not in this booking."
+      "seatPassengerNotFound": "The selected seat references a passenger that is not in this booking.",
+      "seatDuplicateInBooking": "Seat {{seatNumber}} is selected more than once for the same flight.",
+      "seatPassengerDuplicate": "Each passenger may select at most one seat per flight.",
+      "seatNotAllowedForInfant": "Infants (INF) cannot be assigned a separate seat (BR-02).",
+      "seatNotFound": "Seat {{seatNumber}} does not exist on the selected flight.",
+      "seatCabinClassMismatch": "Seat {{seatNumber}} does not belong to the selected cabin class.",
+      "infantCapacityExceeded": "The number of infants on flight {{flightNumber}} exceeds the limit of {{max}} (10% of aircraft capacity, BR-02)."
     }
   },
   "member": {

@@ -12,8 +12,12 @@ import {
   Flight,
   FlightFareClass,
   FlightStatus,
+  User,
+  UserRole,
+  UserStatus,
 } from '../../src/database/index.js';
 import { sequelize } from '../../src/database/sequelize.js';
+import { jwtService } from '../../src/modules/auth/jwt.service.js';
 
 // Real MySQL 8 + Redis run. Enable with RUN_DB_TESTS=1 against a disposable database
 // whose name contains "test" (never the development database).
@@ -36,6 +40,10 @@ describe.skipIf(!runDbTests)('POST /api/v1/public/bookings against MySQL (BE-10)
   let flightId: number;
   let fareClassId: number;
   let repriceToken: string;
+  let testUserId: number;
+  let otherUserId: number;
+  let testUserToken: string;
+  let otherUserToken: string;
 
   function bookingBody(): Record<string, unknown> {
     return {
@@ -56,11 +64,14 @@ describe.skipIf(!runDbTests)('POST /api/v1/public/bookings against MySQL (BE-10)
     };
   }
 
-  function postBooking(idempotencyKey: string): Promise<BookingResult> {
-    return request(app)
+  function postBooking(idempotencyKey: string, bearerToken?: string): Promise<BookingResult> {
+    const req = request(app)
       .post('/api/v1/public/bookings')
-      .set('Idempotency-Key', idempotencyKey)
-      .send(bookingBody()) as unknown as Promise<BookingResult>;
+      .set('Idempotency-Key', idempotencyKey);
+    if (bearerToken) {
+      req.set('Authorization', `Bearer ${bearerToken}`);
+    }
+    return req.send(bookingBody()) as unknown as Promise<BookingResult>;
   }
 
   async function setSeatsAvailable(seats: number): Promise<void> {
@@ -139,6 +150,34 @@ describe.skipIf(!runDbTests)('POST /api/v1/public/bookings against MySQL (BE-10)
       });
     expect(reprice.status).toBe(409);
     repriceToken = reprice.body.error.repriceChange.newRepriceToken as string;
+
+    const suffix = randomUUID().slice(0, 8);
+    const user1 = await User.create({
+      email: `be10-test-1-${suffix}@example.com`,
+      passwordHash: 'not-used-in-jwt-test',
+      fullName: 'BE10 Test Member 1',
+      role: UserRole.MEMBER,
+      status: UserStatus.ACTIVE,
+    });
+    const user2 = await User.create({
+      email: `be10-test-2-${suffix}@example.com`,
+      passwordHash: 'not-used-in-jwt-test',
+      fullName: 'BE10 Test Member 2',
+      role: UserRole.MEMBER,
+      status: UserStatus.ACTIVE,
+    });
+    testUserId = Number(user1.id);
+    otherUserId = Number(user2.id);
+    testUserToken = jwtService.signAccessToken({
+      id: testUserId,
+      email: user1.email,
+      role: UserRole.MEMBER,
+    });
+    otherUserToken = jwtService.signAccessToken({
+      id: otherUserId,
+      email: user2.email,
+      role: UserRole.MEMBER,
+    });
   }, 60_000);
 
   afterAll(async () => {
@@ -166,6 +205,12 @@ describe.skipIf(!runDbTests)('POST /api/v1/public/bookings against MySQL (BE-10)
     }
     if (flightId) {
       await Flight.destroy({ where: { id: flightId } });
+    }
+    if (testUserId) {
+      await User.destroy({ where: { id: testUserId } });
+    }
+    if (otherUserId) {
+      await User.destroy({ where: { id: otherUserId } });
     }
   }, 60_000);
 
@@ -197,6 +242,26 @@ describe.skipIf(!runDbTests)('POST /api/v1/public/bookings against MySQL (BE-10)
       expect(result.status).toBe(409);
       expect(result.body.error?.code).toBe('IDEMPOTENCY_CONFLICT');
     }
+    expect(await countBookingsForKeys([key])).toBe(1);
+    expect(await seatsAvailable()).toBe(1);
+  }, 60_000);
+
+  it('replays Idempotency-Key for the same authenticated member and rejects another member (BIGINT string userId)', async () => {
+    await setSeatsAvailable(2);
+    const key = randomUUID();
+    createdKeys.push(key);
+
+    const first = await postBooking(key, testUserToken);
+    expect(first.status).toBe(201);
+
+    const replay = await postBooking(key, testUserToken);
+    expect(replay.status).toBe(201);
+    expect(replay.body.data?.pnrCode).toBe(first.body.data?.pnrCode);
+
+    const other = await postBooking(key, otherUserToken);
+    expect(other.status).toBe(409);
+    expect(other.body.error?.code).toBe('IDEMPOTENCY_CONFLICT');
+
     expect(await countBookingsForKeys([key])).toBe(1);
     expect(await seatsAvailable()).toBe(1);
   }, 60_000);

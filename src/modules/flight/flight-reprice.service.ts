@@ -79,6 +79,7 @@ export interface RepriceOptions {
   locale?: SupportedLocale;
   pricingConfig?: MvpFlightPricingConfig;
   clock?: Clock;
+  segmentFieldPrefix?: string;
 }
 
 export type QuoteSegmentInput = Pick<RepriceSelectedSegmentInput, 'flightId' | 'fareClassId'>;
@@ -130,6 +131,12 @@ function buildInvalidSegmentError(field: string, reason: string): AppError {
     code: 'VALIDATION_FAILED',
     details: [{ field, reason }],
   });
+}
+
+function formatSegmentField(prefix: string, index: number, key: 'flightId' | 'fareClassId'): string {
+  return prefix === 'selectedSegments'
+    ? `${prefix}.${index}.${key}`
+    : `${prefix}[${index}].${key}`;
 }
 
 function buildUnitPrices(params: {
@@ -368,6 +375,7 @@ export class FlightRepriceService {
     const locale = options.locale ?? 'vi';
     const pricingConfig = options.pricingConfig ?? getDefaultMvpPricingConfig();
     const now = (options.clock ?? this.defaultClock)();
+    const fieldPrefix = options.segmentFieldPrefix ?? 'selectedSegments';
 
     const uniqueFlightIds = Array.from(
       new Set(input.selectedSegments.map((segment) => segment.flightId)),
@@ -390,7 +398,7 @@ export class FlightRepriceService {
         const flight = flightById.get(selected.flightId);
         if (!flight) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceFlightNotFound', {
               lng: locale,
               flightId: selected.flightId,
@@ -400,7 +408,7 @@ export class FlightRepriceService {
 
         if (!ELIGIBLE_FLIGHT_STATUSES.has(flight.status)) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceFlightUnavailable', {
               lng: locale,
               flightId: selected.flightId,
@@ -413,7 +421,7 @@ export class FlightRepriceService {
         );
         if (!fareClass) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.fareClassId`,
+            formatSegmentField(fieldPrefix, index, 'fareClassId'),
             i18next.t('flight.errors.repriceFareClassNotFound', {
               lng: locale,
               fareClassId: selected.fareClassId,
@@ -430,7 +438,7 @@ export class FlightRepriceService {
           !arrivalAirport
         ) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceFlightUnavailable', {
               lng: locale,
               flightId: selected.flightId,
@@ -445,7 +453,7 @@ export class FlightRepriceService {
         const departureTime = new Date(flight.departureTime);
         if (!meetsSalesCutoff(departureTime, now, isInternational)) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceCutoffViolated', {
               lng: locale,
               flightId: selected.flightId,

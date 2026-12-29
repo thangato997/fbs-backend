@@ -66,8 +66,15 @@
       "segmentsMismatchToken": "Danh sách chặng bay không khớp với reprice token.",
       "passengerCountMismatchToken": "Số lượng hành khách không khớp với reprice token.",
       "sessionIdRequired": "Cần sessionId khi chọn ghế để giữ chỗ.",
+      "sessionIdInvalid": "Header X-Session-Id không hợp lệ (tối đa 64 ký tự).",
       "seatFlightNotInBooking": "Ghế được chọn không thuộc chặng bay trong đơn.",
-      "seatPassengerNotFound": "Ghế được chọn trỏ tới hành khách không tồn tại trong đơn."
+      "seatPassengerNotFound": "Ghế được chọn trỏ tới hành khách không tồn tại trong đơn.",
+      "seatDuplicateInBooking": "Ghế {{seatNumber}} bị chọn trùng trong cùng chuyến bay.",
+      "seatPassengerDuplicate": "Mỗi hành khách chỉ được chọn tối đa một ghế trên mỗi chuyến bay.",
+      "seatNotAllowedForInfant": "Em bé (INF) không được gán ghế riêng (BR-02).",
+      "seatNotFound": "Ghế {{seatNumber}} không tồn tại trên chuyến bay đã chọn.",
+      "seatCabinClassMismatch": "Ghế {{seatNumber}} không thuộc hạng khoang đã chọn.",
+      "infantCapacityExceeded": "Số lượng em bé trên chuyến bay {{flightNumber}} vượt quá giới hạn tối đa {{max}} (10% sức chứa tàu bay, BR-02)."
     }
   },
   "member": {

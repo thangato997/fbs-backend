@@ -21,6 +21,7 @@ export interface BookingSegmentSummaryDto {
   flightNumber: string;
   airlineCode: string;
   airlineName: string;
+  airlineLogoUrl: string | null;
   aircraftModel: string;
   departure: AirportEndpointInfoDto;
   arrival: AirportEndpointInfoDto;
@@ -40,7 +41,12 @@ export interface BookingPriceBreakdownDto {
   totalBaseFare: number;
   totalTaxAndSurcharge: number;
   totalServiceFee: number;
+  totalSeatFee: number;
+  totalBaggageFee: number;
+  totalMealFee: number;
+  totalInsuranceFee: number;
   totalAncillary: number;
+  promoCode: string | null;
   discountAmount: number;
   grandTotal: number;
   currency: string;
@@ -62,6 +68,18 @@ export interface BookingCreatedDataDto {
   priceBreakdown: BookingPriceBreakdownDto;
 }
 
+export interface FlightSummarySource {
+  flightNumber: string;
+  departureTerminal?: string | null;
+  arrivalTerminal?: string | null;
+  departureTime: Date | string;
+  arrivalTime: Date | string;
+  airline: Pick<Airline, 'codeIata' | 'name' | 'logoUrl'>;
+  aircraft: Pick<Aircraft, 'modelName'>;
+  departureAirport: Pick<Airport, 'codeIata' | 'cityName' | 'airportName' | 'timezone'>;
+  arrivalAirport: Pick<Airport, 'codeIata' | 'cityName' | 'airportName' | 'timezone'>;
+}
+
 export type LoadedFlight = Flight & {
   airline: Airline;
   aircraft: Aircraft;
@@ -69,9 +87,14 @@ export type LoadedFlight = Flight & {
   arrivalAirport: Airport;
 };
 
+export type BookingPassengerSummarySource = Pick<
+  BookingPassenger,
+  'id' | 'passengerType' | 'title' | 'lastName' | 'firstName'
+>;
+
 export interface BookingSegmentWithFlight {
-  segment: BookingSegment;
-  flight: LoadedFlight;
+  segment: Pick<BookingSegment, 'flightId'>;
+  flight: FlightSummarySource;
 }
 
 function toSegmentSummary(
@@ -93,6 +116,7 @@ function toSegmentSummary(
     flightNumber: flight.flightNumber,
     airlineCode: airline.codeIata,
     airlineName: airline.name,
+    airlineLogoUrl: airline.logoUrl ?? null,
     aircraftModel: aircraft.modelName,
     departure: formatAirportEndpointInfo({
       airport: {
@@ -125,7 +149,7 @@ function toSegmentSummary(
 export function toBookingCreatedData(params: {
   booking: Booking;
   segments: BookingSegmentWithFlight[];
-  passengers: BookingPassenger[];
+  passengers: BookingPassengerSummarySource[];
   locale: SupportedLocale;
   now: Date;
 }): BookingCreatedDataDto {
@@ -156,7 +180,12 @@ export function toBookingCreatedData(params: {
       totalBaseFare: toVndNumber(booking.totalBaseFare),
       totalTaxAndSurcharge: toVndNumber(booking.totalTax),
       totalServiceFee: toVndNumber(booking.totalServiceFee),
+      totalSeatFee: 0,
+      totalBaggageFee: 0,
+      totalMealFee: 0,
+      totalInsuranceFee: 0,
       totalAncillary: toVndNumber(booking.totalAncillary),
+      promoCode: null,
       discountAmount: toVndNumber(booking.discountAmount),
       grandTotal: toVndNumber(booking.grandTotal),
       currency: booking.currency,

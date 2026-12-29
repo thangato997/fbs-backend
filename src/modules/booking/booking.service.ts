@@ -11,12 +11,15 @@ import {
   type BookingPassenger,
   type BookingSegment,
   auditLogRepository,
+  DocumentType,
   flightFareClassRepository,
   flightRepository,
   type Flight,
   PassengerGender,
   PassengerType,
   savedPassengerRepository,
+  seatInventoryRepository,
+  SeatStatus,
   toSafeId,
 } from '../../database/index.js';
 import { sequelize } from '../../database/sequelize.js';
@@ -34,6 +37,7 @@ import {
 import type { SupportedLocale } from '../flight/flight-search.timezone.js';
 import {
   type BookingCreatedDataDto,
+  type BookingPassengerSummarySource,
   type BookingSegmentWithFlight,
   type LoadedFlight,
   toBookingCreatedData,
@@ -179,6 +183,15 @@ function buildOutOfSeatsError(): AppError {
   return new AppError({ statusCode: 409, code: 'OUT_OF_SEATS' });
 }
 
+class FareChangedDuringLockError extends Error {
+  constructor() {
+    super('Fare changed while acquiring row lock');
+    this.name = 'FareChangedDuringLockError';
+  }
+}
+
+const MAX_INFANT_CAPACITY_RATIO = 0.1;
+
 export class BookingService {
   private readonly pricingConfig: MvpFlightPricingConfig;
   private readonly defaultClock: Clock;
@@ -202,7 +215,7 @@ export class BookingService {
 
     const quote = await flightRepriceService.quote(
       { selectedSegments: token.segments, passengers: token.passengers },
-      { locale, pricingConfig: this.pricingConfig, clock: () => now },
+      { locale, pricingConfig: this.pricingConfig, clock: () => now, segmentFieldPrefix: 'segments' },
     );
 
     validateBookingPassengers({
@@ -224,11 +237,11 @@ export class BookingService {
 
     const sessionId = context.sessionId;
     const seatsRequired = token.passengers.adult + token.passengers.child;
-    const heldKeys = await this.holdSeats(context, token.segments);
+    const heldKeys = await this.holdSeats(context, quote);
 
-    let booking: Booking;
+    let persisted: { booking: Booking; passengers: BookingPassengerSummarySource[] };
     try {
-      booking = await sequelize.transaction(
+      persisted = await sequelize.transaction(
         { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
         (transaction) =>
           this.persistBooking(
@@ -237,16 +250,73 @@ export class BookingService {
           ),
       );
     } catch (error) {
+      // Never release seat holds on duplicate Idempotency-Key: the winning request may share sessionId.
       if (isIdempotencyKeyViolation(error)) {
         throw new AppError({ statusCode: 409, code: 'IDEMPOTENCY_CONFLICT' });
       }
       if (sessionId && heldKeys.length > 0) {
         await seatHoldService.releaseKeys(heldKeys, sessionId);
       }
+      if (error instanceof FareChangedDuringLockError) {
+        const freshQuote = await flightRepriceService.quote(
+          { selectedSegments: token.segments, passengers: token.passengers },
+          {
+            locale,
+            pricingConfig: this.pricingConfig,
+            clock: () => now,
+            segmentFieldPrefix: 'segments',
+          },
+        );
+        throw this.buildPriceChangedError(
+          token,
+          freshQuote.priceBreakdown.totalAllInAmount,
+          freshQuote.isInternational,
+          now,
+        );
+      }
       throw error;
     }
 
-    return this.buildResponse(booking, locale, now);
+    const segmentsWithFlights: BookingSegmentWithFlight[] = quote.pricedSegments.map(
+      ({ resolved }) => ({
+        segment: { flightId: toSafeId(resolved.flight.id) },
+        flight: {
+          flightNumber: resolved.flight.flightNumber,
+          departureTerminal: resolved.flight.departureTerminal ?? null,
+          arrivalTerminal: resolved.flight.arrivalTerminal ?? null,
+          departureTime: resolved.flight.departureTime,
+          arrivalTime: resolved.flight.arrivalTime,
+          airline: {
+            codeIata: resolved.airline.codeIata,
+            name: resolved.airline.name,
+            logoUrl: resolved.airline.logoUrl ?? null,
+          },
+          aircraft: {
+            modelName: resolved.aircraft.modelName,
+          },
+          departureAirport: {
+            codeIata: resolved.departureAirport.codeIata,
+            cityName: resolved.departureAirport.cityName,
+            airportName: resolved.departureAirport.airportName,
+            timezone: resolved.departureAirport.timezone,
+          },
+          arrivalAirport: {
+            codeIata: resolved.arrivalAirport.codeIata,
+            cityName: resolved.arrivalAirport.cityName,
+            airportName: resolved.arrivalAirport.airportName,
+            timezone: resolved.arrivalAirport.timezone,
+          },
+        },
+      }),
+    );
+
+    return toBookingCreatedData({
+      booking: persisted.booking,
+      segments: segmentsWithFlights,
+      passengers: persisted.passengers,
+      locale,
+      now,
+    });
   }
 
   private buildPriceChangedError(
@@ -277,7 +347,7 @@ export class BookingService {
 
   private async holdSeats(
     context: CreateBookingContext,
-    segments: RepriceTokenSegment[],
+    quote: QuoteResult,
   ): Promise<string[]> {
     const { input, sessionId, locale } = context;
     if (input.seatSelections.length === 0) {
@@ -290,38 +360,106 @@ export class BookingService {
       );
     }
 
-    const flightIds = new Set(segments.map((segment) => segment.flightId));
-    const passengerTempIds = new Set(input.passengers.map((passenger) => passenger.tempId));
-    input.seatSelections.forEach((seat, index) => {
-      if (!flightIds.has(seat.flightId)) {
+    const pricedByFlightId = new Map(
+      quote.pricedSegments.map((priced) => [toSafeId(priced.resolved.flight.id), priced]),
+    );
+    const passengerByTempId = new Map(
+      input.passengers.map((passenger) => [passenger.tempId, passenger]),
+    );
+    const seenFlightSeats = new Set<string>();
+    const seenPassengerFlights = new Set<string>();
+
+    for (let index = 0; index < input.seatSelections.length; index += 1) {
+      const seat = input.seatSelections[index];
+      if (!seat) {
+        continue;
+      }
+      const pricedSegment = pricedByFlightId.get(seat.flightId);
+      if (!pricedSegment) {
         throw buildValidationError(
           `seatSelections[${index}].flightId`,
           i18next.t('booking.errors.seatFlightNotInBooking', { lng: locale }),
         );
       }
-      if (!passengerTempIds.has(seat.passengerTempId)) {
+      const passenger = passengerByTempId.get(seat.passengerTempId);
+      if (!passenger) {
         throw buildValidationError(
           `seatSelections[${index}].passengerTempId`,
           i18next.t('booking.errors.seatPassengerNotFound', { lng: locale }),
         );
       }
-    });
+      if (passenger.type === PassengerType.INF) {
+        throw buildValidationError(
+          `seatSelections[${index}].passengerTempId`,
+          i18next.t('booking.errors.seatNotAllowedForInfant', { lng: locale }),
+        );
+      }
+      const flightSeatKey = `${seat.flightId}:${seat.seatNumber}`;
+      if (seenFlightSeats.has(flightSeatKey)) {
+        throw buildValidationError(
+          `seatSelections[${index}].seatNumber`,
+          i18next.t('booking.errors.seatDuplicateInBooking', {
+            lng: locale,
+            seatNumber: seat.seatNumber,
+          }),
+        );
+      }
+      seenFlightSeats.add(flightSeatKey);
 
-    return seatHoldService.claimSeats(
-      input.seatSelections.map((seat) => ({
-        flightId: seat.flightId,
-        seatNumber: seat.seatNumber,
-      })),
-      sessionId,
-    );
+      const passengerFlightKey = `${seat.flightId}:${seat.passengerTempId}`;
+      if (seenPassengerFlights.has(passengerFlightKey)) {
+        throw buildValidationError(
+          `seatSelections[${index}].seatNumber`,
+          i18next.t('booking.errors.seatPassengerDuplicate', { lng: locale }),
+        );
+      }
+      seenPassengerFlights.add(passengerFlightKey);
+
+      const inventory = await seatInventoryRepository.findByFlightAndSeat(
+        seat.flightId,
+        seat.seatNumber,
+      );
+      if (!inventory) {
+        throw buildValidationError(
+          `seatSelections[${index}].seatNumber`,
+          i18next.t('booking.errors.seatNotFound', {
+            lng: locale,
+            seatNumber: seat.seatNumber,
+          }),
+        );
+      }
+      if (inventory.status !== SeatStatus.AVAILABLE) {
+        throw new AppError({ statusCode: 409, code: 'SEAT_ALREADY_LOCKED' });
+      }
+      if (inventory.cabinClass !== pricedSegment.resolved.fareClass.cabinClass) {
+        throw buildValidationError(
+          `seatSelections[${index}].seatNumber`,
+          i18next.t('booking.errors.seatCabinClassMismatch', {
+            lng: locale,
+            seatNumber: seat.seatNumber,
+          }),
+        );
+      }
+    }
+
+    const sortedTargets = input.seatSelections
+      .map((seat) => ({ flightId: seat.flightId, seatNumber: seat.seatNumber }))
+      .sort((a, b) => a.flightId - b.flightId || a.seatNumber.localeCompare(b.seatNumber));
+
+    return seatHoldService.claimSeats(sortedTargets, sessionId);
   }
 
   private async persistBooking(
     params: PersistBookingParams,
     transaction: Transaction,
-  ): Promise<Booking> {
+  ): Promise<{ booking: Booking; passengers: BookingPassengerSummarySource[] }> {
     const { context, passengers, segments, quote, seatsRequired, now } = params;
-    const { input, idempotencyKey, userId, ipAddress } = context;
+    const { input, idempotencyKey, userId, ipAddress, locale } = context;
+
+    const pricedByFareClassId = new Map(
+      quote.pricedSegments.map((priced) => [toSafeId(priced.resolved.fareClass.id), priced]),
+    );
+    const infantCount = passengers.filter((p) => p.type === PassengerType.INF).length;
 
     // Lock fare classes in ascending (flightId, fareClassId) order to avoid deadlocks (AGENTS.md §4).
     const lockOrder = [...segments].sort(
@@ -334,6 +472,35 @@ export class BookingService {
       });
       if (!fareClass || fareClass.seatsAvailable < seatsRequired) {
         throw buildOutOfSeatsError();
+      }
+      const priced = pricedByFareClassId.get(segment.fareClassId);
+      if (
+        !priced ||
+        !new Decimal(fareClass.baseFare).eq(priced.resolved.fareClass.baseFare) ||
+        !new Decimal(fareClass.taxAmount).eq(priced.resolved.fareClass.taxAmount) ||
+        !new Decimal(fareClass.surcharge).eq(priced.resolved.fareClass.surcharge)
+      ) {
+        throw new FareChangedDuringLockError();
+      }
+      if (infantCount > 0) {
+        const seatCapacity = Number(priced.resolved.aircraft.seatCapacity);
+        if (Number.isFinite(seatCapacity) && seatCapacity > 0) {
+          const maxInfants = Math.floor(seatCapacity * MAX_INFANT_CAPACITY_RATIO);
+          const activeInfants = await bookingPassengerRepository.countActiveInfantsByFlight(
+            segment.flightId,
+            transaction,
+          );
+          if (activeInfants + infantCount > maxInfants) {
+            throw buildValidationError(
+              'passengers',
+              i18next.t('booking.errors.infantCapacityExceeded', {
+                lng: locale,
+                flightNumber: priced.resolved.flight.flightNumber,
+                max: maxInfants,
+              }),
+            );
+          }
+        }
       }
       const decremented = await flightFareClassRepository.decrementSeatsAvailable(
         segment.fareClassId,
@@ -379,6 +546,7 @@ export class BookingService {
     );
 
     const passengerIdByTempId = new Map<string, number>();
+    const createdPassengers: BookingPassengerSummarySource[] = [];
     const orderedPassengers = [...passengers].sort(
       (a, b) => PASSENGER_TYPE_RANK[a.type] - PASSENGER_TYPE_RANK[b.type],
     );
@@ -395,13 +563,22 @@ export class BookingService {
           nationality: passenger.nationality,
           documentNumber: passenger.documentNumber ?? null,
           passportExpiry: passenger.passportExpiry ?? null,
-          accompanyingAdtId: passenger.accompanyingAdtTempId
-            ? (passengerIdByTempId.get(passenger.accompanyingAdtTempId) ?? null)
-            : null,
+          accompanyingAdtId:
+            passenger.type === PassengerType.INF && passenger.accompanyingAdtTempId
+              ? (passengerIdByTempId.get(passenger.accompanyingAdtTempId) ?? null)
+              : null,
         },
         { transaction },
       );
-      passengerIdByTempId.set(passenger.tempId, created.id);
+      const passengerId = toSafeId(created.id);
+      passengerIdByTempId.set(passenger.tempId, passengerId);
+      createdPassengers.push({
+        id: passengerId,
+        passengerType: passenger.type,
+        title: passenger.title,
+        lastName: passenger.lastName,
+        firstName: passenger.firstName,
+      });
     }
 
     await auditLogRepository.append(
@@ -423,17 +600,18 @@ export class BookingService {
     if (userId !== null) {
       for (const passenger of passengers) {
         if (passenger.saveToProfile) {
-          await this.saveToProfile(userId, passenger, transaction);
+          await this.saveToProfile(userId, passenger, quote.isInternational, transaction);
         }
       }
     }
 
-    return booking;
+    return { booking, passengers: createdPassengers };
   }
 
   private async saveToProfile(
     userId: number,
     passenger: BookingPassengerInput,
+    isInternational: boolean,
     transaction: Transaction,
   ): Promise<void> {
     const existing = await savedPassengerRepository.findOne(
@@ -443,6 +621,10 @@ export class BookingService {
     if (existing) {
       return;
     }
+    const documentType =
+      !isInternational && passenger.documentNumber && !passenger.passportExpiry
+        ? DocumentType.CCCD
+        : DocumentType.PASSPORT;
     await savedPassengerRepository.create(
       {
         userId,
@@ -452,6 +634,7 @@ export class BookingService {
         gender: GENDER_BY_TITLE[passenger.title],
         dob: passenger.dob,
         nationality: passenger.nationality,
+        documentType,
         documentNumber: passenger.documentNumber ?? null,
         passportExpiry: passenger.passportExpiry ?? null,
       },
@@ -478,7 +661,7 @@ export class BookingService {
     context: CreateBookingContext,
     now: Date,
   ): Promise<BookingCreatedDataDto> {
-    const records = await this.loadBookingRecords(existing.id);
+    const records = await this.loadBookingRecords(toSafeId(existing.id));
     const storedFingerprint = buildRequestFingerprint({
       contact: {
         fullName: existing.contactFullName,
@@ -519,7 +702,11 @@ export class BookingService {
       })),
     });
 
-    const ownerMatches = (existing.userId ?? null) === context.userId;
+    const existingUserId =
+      existing.userId === null || existing.userId === undefined
+        ? null
+        : toSafeId(existing.userId);
+    const ownerMatches = existingUserId === context.userId;
     if (!ownerMatches || storedFingerprint !== requestFingerprint) {
       throw new AppError({ statusCode: 409, code: 'IDEMPOTENCY_CONFLICT' });
     }
@@ -539,7 +726,7 @@ export class BookingService {
     now: Date,
     records?: BookingRecords,
   ): Promise<BookingCreatedDataDto> {
-    const { segments, passengers } = records ?? (await this.loadBookingRecords(booking.id));
+    const { segments, passengers } = records ?? (await this.loadBookingRecords(toSafeId(booking.id)));
     const flights = await flightRepository.findForReprice(
       segments.map((segment) => toSafeId(segment.flightId)),
       segments.map((segment) => toSafeId(segment.fareClassId)),

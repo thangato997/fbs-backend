@@ -267,12 +267,12 @@ export class FlightRepository extends BaseRepository<Flight> {
         {
           model: Airline,
           as: 'airline',
-          attributes: ['id', 'codeIata', 'name', 'isActive'],
+          attributes: ['id', 'codeIata', 'name', 'logoUrl', 'isActive'],
         },
         {
           model: Aircraft,
           as: 'aircraft',
-          attributes: ['id', 'modelName'],
+          attributes: ['id', 'modelName', 'seatCapacity'],
         },
         {
           model: Airport,
@@ -290,6 +290,7 @@ export class FlightRepository extends BaseRepository<Flight> {
           attributes: [
             'id',
             'flightId',
+            'cabinClass',
             'fareFamilyName',
             'baseFare',
             'taxAmount',

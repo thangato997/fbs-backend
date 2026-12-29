@@ -8,8 +8,6 @@ import {
 
 vi.mock('../../src/config/redis.js', () => ({
   redis: {
-    set: vi.fn(),
-    get: vi.fn(),
     eval: vi.fn(),
   },
 }));
@@ -24,8 +22,8 @@ describe('SeatHoldService (seat_hold:{flightId}:{seatNumber})', () => {
     service = new SeatHoldService();
   });
 
-  it('claims free seats with NX and a 30s TTL', async () => {
-    redisMock.set.mockResolvedValue('OK');
+  it('atomically claims free seats via Lua script with a 30s TTL', async () => {
+    redisMock.eval.mockResolvedValue(1);
 
     const keys = await service.claimSeats(
       [{ flightId: 10, seatNumber: '12B' }],
@@ -33,56 +31,59 @@ describe('SeatHoldService (seat_hold:{flightId}:{seatNumber})', () => {
     );
 
     expect(keys).toEqual([buildSeatHoldKey(10, '12B')]);
-    expect(redisMock.set).toHaveBeenCalledWith(
+    expect(redisMock.eval).toHaveBeenCalledWith(
+      expect.stringContaining('redis.call("set", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))'),
+      1,
       'seat_hold:10:12B',
       'sess_1',
-      'EX',
-      SEAT_HOLD_TTL_SECONDS,
-      'NX',
+      String(SEAT_HOLD_TTL_SECONDS),
     );
   });
 
-  it('lets the same session keep a seat it already holds', async () => {
-    redisMock.set.mockResolvedValueOnce(null).mockResolvedValueOnce('OK');
-    redisMock.get.mockResolvedValue('sess_1');
+  it('refreshes a seat already held by the same session without marking it newly acquired', async () => {
+    redisMock.eval.mockResolvedValue(2);
 
     const keys = await service.claimSeats([{ flightId: 10, seatNumber: '12B' }], 'sess_1');
 
     expect(keys).toEqual([]);
-    expect(redisMock.eval).not.toHaveBeenCalled();
+    expect(redisMock.eval).toHaveBeenCalledTimes(1);
   });
 
   it('rejects a seat held by another session with SEAT_ALREADY_LOCKED', async () => {
-    redisMock.set.mockResolvedValue(null);
-    redisMock.get.mockResolvedValue('sess_other');
+    redisMock.eval.mockResolvedValue(0);
 
     await expect(
       service.claimSeats([{ flightId: 10, seatNumber: '12B' }], 'sess_1'),
     ).rejects.toMatchObject({ statusCode: 409, code: 'SEAT_ALREADY_LOCKED' });
   });
 
-  it('releases seats it newly acquired when a later seat is locked by someone else', async () => {
-    redisMock.set
-      .mockResolvedValueOnce('OK')
-      .mockResolvedValueOnce(null);
-    redisMock.get.mockResolvedValue('sess_other');
+  it('releases only newly acquired seats when a later seat is locked by someone else', async () => {
+    redisMock.eval
+      .mockResolvedValueOnce(2) // 12A already owned by sess_1 (refreshed)
+      .mockResolvedValueOnce(1) // 12B newly acquired by sess_1
+      .mockResolvedValueOnce(0) // 12C held by another session
+      .mockResolvedValueOnce(1); // release 12B
 
     await expect(
       service.claimSeats(
         [
           { flightId: 10, seatNumber: '12A' },
           { flightId: 10, seatNumber: '12B' },
+          { flightId: 10, seatNumber: '12C' },
         ],
         'sess_1',
       ),
     ).rejects.toMatchObject({ code: 'SEAT_ALREADY_LOCKED' });
 
-    expect(redisMock.eval).toHaveBeenCalledTimes(1);
-    expect(redisMock.eval).toHaveBeenCalledWith(
+    const releaseCalls = redisMock.eval.mock.calls.filter(
+      (call) => typeof call[0] === 'string' && call[0].includes('redis.call("del", KEYS[1])'),
+    );
+    expect(releaseCalls).toHaveLength(1);
+    expect(releaseCalls[0]).toEqual([
       expect.stringContaining('redis.call("del", KEYS[1])'),
       1,
-      'seat_hold:10:12A',
+      'seat_hold:10:12B',
       'sess_1',
-    );
+    ]);
   });
 });

@@ -142,7 +142,11 @@ export function validateBookingPassengers(params: ValidateBookingPassengersParam
     return;
   }
 
-  const lastSegment = segments[segments.length - 1];
+  const lastSegment = segments.reduce<PassengerValidationSegment | undefined>(
+    (latest, segment) =>
+      !latest || segment.arrivalTime.getTime() > latest.arrivalTime.getTime() ? segment : latest,
+    undefined,
+  );
   if (!lastSegment) {
     return;
   }

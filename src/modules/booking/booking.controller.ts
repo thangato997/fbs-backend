@@ -25,6 +25,29 @@ function readIdempotencyKey(req: Request, locale: SupportedLocale): string {
   return value;
 }
 
+const MAX_SESSION_ID_LENGTH = 64;
+
+function readSessionId(
+  req: Request,
+  input: CreateBookingInput,
+  locale: SupportedLocale,
+): string | null {
+  if (input.sessionId) {
+    return input.sessionId;
+  }
+  const headerValue = req.header('X-Session-Id')?.trim();
+  if (!headerValue) {
+    return null;
+  }
+  if (headerValue.length > MAX_SESSION_ID_LENGTH) {
+    throw buildValidationError(
+      'X-Session-Id',
+      i18next.t('booking.errors.sessionIdInvalid', { lng: locale }),
+    );
+  }
+  return headerValue;
+}
+
 export class BookingController {
   private readonly bookingService: BookingService;
 
@@ -38,7 +61,7 @@ export class BookingController {
     const data = await this.bookingService.createBooking({
       input,
       idempotencyKey: readIdempotencyKey(req, locale),
-      sessionId: input.sessionId ?? req.header('X-Session-Id') ?? null,
+      sessionId: readSessionId(req, input, locale),
       userId: req.user?.id ?? null,
       ipAddress: req.ip ?? null,
       locale,
