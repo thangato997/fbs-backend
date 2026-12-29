@@ -36,7 +36,7 @@ export const bookingPassengerSchema = z.object({
   saveToProfile: z.boolean().default(false),
 });
 
-export const createBookingSchema = z.object({
+const createBookingBaseSchema = z.object({
   repriceToken: z.string().min(1),
   contact: z.object({
     fullName: z.string().min(1).max(120),
@@ -63,6 +63,27 @@ export const createBookingSchema = z.object({
     )
     .default([]),
   sessionId: z.string().min(1).max(64).nullable().optional(),
+  promoCode: z.string().nullable().optional(),
+  ancillaries: z.array(z.unknown()).optional(),
+});
+
+// Voucher (BE-17) and ancillaries (BE-16) are not implemented yet; reject them explicitly
+// so the customer is never charged a different amount than the one quoted.
+export const createBookingSchema = createBookingBaseSchema.superRefine((body, ctx) => {
+  if (body.promoCode) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['promoCode'],
+      message: 'Promotion codes are not supported yet (BE-17).',
+    });
+  }
+  if (body.ancillaries && body.ancillaries.length > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['ancillaries'],
+      message: 'Ancillary services are not supported yet (BE-16).',
+    });
+  }
 });
 
 export type CreateBookingInput = z.infer<typeof createBookingSchema>;

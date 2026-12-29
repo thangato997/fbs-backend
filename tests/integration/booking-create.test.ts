@@ -166,6 +166,10 @@ describe('POST /api/v1/public/bookings (BE-10)', () => {
         title: 'MR',
         lastName: 'NGUYEN',
         firstName: 'VAN AN',
+        dob: '1995-08-15',
+        nationality: 'VN',
+        documentNumber: null,
+        passportExpiry: null,
       },
     ] as never);
     vi.spyOn(auditLogRepository, 'append').mockResolvedValue({} as never);
@@ -357,6 +361,100 @@ describe('POST /api/v1/public/bookings (BE-10)', () => {
     expect(response.status).toBe(201);
     expect(response.body.data).toMatchObject({ bookingId: 90012, pnrCode: 'VX8K9P' });
     expect(bookingRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects a reused Idempotency-Key whose passenger details differ with 409 IDEMPOTENCY_CONFLICT', async () => {
+    mockDependencies();
+    vi.spyOn(bookingRepository, 'findByIdempotencyKey').mockResolvedValue({
+      id: 90012,
+      bookingCode: 'VX8K9P',
+      status: 'PENDING_PAYMENT',
+      userId: null,
+      ttlExpiresAt: new Date('2027-02-20T00:15:00.000Z'),
+      contactFullName: 'Nguyen Van An',
+      contactEmail: 'an.nguyen@email.com',
+      contactPhone: '0909888684',
+      totalBaseFare: '1450000.00',
+      totalTax: '580000.00',
+      totalServiceFee: '0.00',
+      totalAncillary: '0.00',
+      discountAmount: '0.00',
+      grandTotal: '2030000.00',
+      currency: 'VND',
+    } as never);
+    const app = buildApp();
+
+    const response = await request(app)
+      .post('/api/v1/public/bookings')
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(buildBody({}, [adultPassenger({ firstName: 'MINH' })]));
+
+    expect(response.status).toBe(409);
+    expect(response.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    expect(bookingRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects a reused Idempotency-Key from a different owner with 409 IDEMPOTENCY_CONFLICT', async () => {
+    mockDependencies();
+    vi.spyOn(bookingRepository, 'findByIdempotencyKey').mockResolvedValue({
+      id: 90012,
+      bookingCode: 'VX8K9P',
+      status: 'PENDING_PAYMENT',
+      userId: 42,
+      ttlExpiresAt: new Date('2027-02-20T00:15:00.000Z'),
+      contactFullName: 'Nguyen Van An',
+      contactEmail: 'an.nguyen@email.com',
+      contactPhone: '0909888684',
+      totalBaseFare: '1450000.00',
+      totalTax: '580000.00',
+      totalServiceFee: '0.00',
+      totalAncillary: '0.00',
+      discountAmount: '0.00',
+      grandTotal: '2030000.00',
+      currency: 'VND',
+    } as never);
+    const app = buildApp();
+
+    const response = await request(app)
+      .post('/api/v1/public/bookings')
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(buildBody());
+
+    expect(response.status).toBe(409);
+    expect(response.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+  });
+
+  it('rejects promoCode with 400 VALIDATION_FAILED instead of silently ignoring it', async () => {
+    mockDependencies();
+    const app = buildApp();
+
+    const response = await request(app)
+      .post('/api/v1/public/bookings')
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(buildBody({ promoCode: 'SANVE300' }));
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toMatchObject({
+      code: 'VALIDATION_FAILED',
+      details: [{ field: 'promoCode' }],
+    });
+    expect(bookingRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-empty ancillaries with 400 VALIDATION_FAILED', async () => {
+    mockDependencies();
+    const app = buildApp();
+
+    const response = await request(app)
+      .post('/api/v1/public/bookings')
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(buildBody({ ancillaries: [{ ancillaryCode: 'BAG_20KG' }] }));
+
+    expect(response.status).toBe(400);
+    expect(response.body.error).toMatchObject({
+      code: 'VALIDATION_FAILED',
+      details: [{ field: 'ancillaries' }],
+    });
   });
 
   it('maps a concurrent duplicate Idempotency-Key insert to 409 IDEMPOTENCY_CONFLICT', async () => {

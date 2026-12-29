@@ -9,6 +9,7 @@ import {
   bookingSegmentRepository,
   BookingStatus,
   type BookingPassenger,
+  type BookingSegment,
   auditLogRepository,
   flightFareClassRepository,
   flightRepository,
@@ -148,6 +149,32 @@ function isIdempotencyKeyViolation(error: unknown): boolean {
   );
 }
 
+interface BookingRecords {
+  segments: BookingSegment[];
+  passengers: BookingPassenger[];
+}
+
+interface RequestFingerprintSource {
+  contact: { fullName: string; email: string; phone: string };
+  segments: Array<{ flightId: number; fareClassId: number }>;
+  passengers: Array<{
+    type: string;
+    title: string;
+    lastName: string;
+    firstName: string;
+    dob: string;
+    nationality: string;
+    documentNumber: string | null;
+    passportExpiry: string | null;
+  }>;
+}
+
+// Business fields only: the reprice token and seat selections are not persisted, so they cannot be compared.
+function buildRequestFingerprint(source: RequestFingerprintSource): string {
+  const passengers = source.passengers.map((passenger) => JSON.stringify(passenger)).sort();
+  return JSON.stringify({ contact: source.contact, segments: source.segments, passengers });
+}
+
 function buildOutOfSeatsError(): AppError {
   return new AppError({ statusCode: 409, code: 'OUT_OF_SEATS' });
 }
@@ -167,7 +194,7 @@ export class BookingService {
 
     const existing = await bookingRepository.findByIdempotencyKey(idempotencyKey);
     if (existing) {
-      return this.buildResponse(existing, locale, now);
+      return this.replayBooking(existing, context, now);
     }
 
     const token = repriceTokenService.verify(input.repriceToken, locale);
@@ -446,15 +473,73 @@ export class BookingService {
     throw new Error('Unable to generate a unique booking code');
   }
 
+  private async replayBooking(
+    existing: Booking,
+    context: CreateBookingContext,
+    now: Date,
+  ): Promise<BookingCreatedDataDto> {
+    const records = await this.loadBookingRecords(existing.id);
+    const storedFingerprint = buildRequestFingerprint({
+      contact: {
+        fullName: existing.contactFullName,
+        email: existing.contactEmail,
+        phone: existing.contactPhone,
+      },
+      segments: records.segments.map((segment) => ({
+        flightId: toSafeId(segment.flightId),
+        fareClassId: toSafeId(segment.fareClassId),
+      })),
+      passengers: records.passengers.map((passenger) => ({
+        type: passenger.passengerType,
+        title: passenger.title,
+        lastName: passenger.lastName,
+        firstName: passenger.firstName,
+        dob: passenger.dob,
+        nationality: passenger.nationality,
+        documentNumber: passenger.documentNumber ?? null,
+        passportExpiry: passenger.passportExpiry ?? null,
+      })),
+    });
+    const requestFingerprint = buildRequestFingerprint({
+      contact: {
+        fullName: context.input.contact.fullName,
+        email: context.input.contact.email,
+        phone: normalizeVietnamesePhone(context.input.contact.phone),
+      },
+      segments: context.input.segments,
+      passengers: context.input.passengers.map((passenger) => ({
+        type: passenger.type,
+        title: passenger.title,
+        lastName: passenger.lastName,
+        firstName: passenger.firstName,
+        dob: passenger.dob,
+        nationality: passenger.nationality,
+        documentNumber: passenger.documentNumber ?? null,
+        passportExpiry: passenger.passportExpiry ?? null,
+      })),
+    });
+
+    const ownerMatches = (existing.userId ?? null) === context.userId;
+    if (!ownerMatches || storedFingerprint !== requestFingerprint) {
+      throw new AppError({ statusCode: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    }
+    return this.buildResponse(existing, context.locale, now, records);
+  }
+
+  private async loadBookingRecords(bookingId: number): Promise<BookingRecords> {
+    return {
+      segments: await bookingSegmentRepository.findByBookingId(bookingId),
+      passengers: await bookingPassengerRepository.findByBookingId(bookingId),
+    };
+  }
+
   private async buildResponse(
     booking: Booking,
     locale: SupportedLocale,
     now: Date,
+    records?: BookingRecords,
   ): Promise<BookingCreatedDataDto> {
-    const segments = await bookingSegmentRepository.findByBookingId(booking.id);
-    const passengers: BookingPassenger[] = await bookingPassengerRepository.findByBookingId(
-      booking.id,
-    );
+    const { segments, passengers } = records ?? (await this.loadBookingRecords(booking.id));
     const flights = await flightRepository.findForReprice(
       segments.map((segment) => toSafeId(segment.flightId)),
       segments.map((segment) => toSafeId(segment.fareClassId)),
