@@ -1,5 +1,6 @@
 import { literal, Op, QueryTypes, where, type Transaction, type WhereOptions } from 'sequelize';
 import {
+  AncillaryType,
   Booking,
   BookingAncillary,
   BookingPassenger,
@@ -288,6 +289,25 @@ export class TicketRepository extends BaseRepository<Ticket> {
 export class BookingAncillaryRepository extends BaseRepository<BookingAncillary> {
   constructor() {
     super(BookingAncillary);
+  }
+
+  async findSeatAncillariesByBookingSegmentIds(
+    bookingSegmentIds: number[],
+    options?: QueryOptions,
+  ): Promise<BookingAncillary[]> {
+    const uniqueIds = Array.from(new Set(bookingSegmentIds));
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+
+    return this.findAll({
+      ...options,
+      where: {
+        bookingSegmentId: { [Op.in]: uniqueIds },
+        ancillaryType: AncillaryType.SEAT,
+      },
+      order: [['id', 'ASC']],
+    });
   }
 }
 

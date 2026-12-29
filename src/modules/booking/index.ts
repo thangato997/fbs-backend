@@ -31,3 +31,14 @@ export function createBookingRouter(options?: CreateBookingRouterOptions): Route
 
   return router;
 }
+
+export {
+  BookingExpirationJob,
+  bookingExpirationJob,
+  BOOKING_EXPIRATION_BATCH_SIZE,
+  BOOKING_EXPIRATION_CRON,
+  BOOKING_EXPIRATION_LOCK_KEY,
+  BOOKING_EXPIRATION_LOCK_TTL_MS,
+  type BookingExpirationJobOptions,
+  type BookingExpirationRunResult,
+} from './booking-expiration.job.js';

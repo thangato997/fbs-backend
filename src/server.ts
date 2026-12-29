@@ -3,6 +3,7 @@ import { env } from './config/env.js';
 import { logger } from './config/logger.js';
 import { closeRedis } from './config/redis.js';
 import { closeDatabase } from './database/sequelize.js';
+import { bookingExpirationJob } from './modules/booking/booking-expiration.job.js';
 
 const app = createApp();
 
@@ -11,6 +12,7 @@ const server = app.listen(env.PORT, () => {
     { port: env.PORT, env: env.NODE_ENV },
     `FBS Backend listening on http://localhost:${env.PORT}`,
   );
+  bookingExpirationJob.start();
 });
 
 function shutdown(signal: string): void {
@@ -21,6 +23,7 @@ function shutdown(signal: string): void {
       process.exit(1);
     }
     try {
+      await bookingExpirationJob.stop();
       await closeDatabase();
       await closeRedis();
     } catch (closeErr) {
