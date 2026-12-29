@@ -15,7 +15,14 @@ const server = app.listen(env.PORT, () => {
   bookingExpirationJob.start();
 });
 
+let isShuttingDown = false;
+
 function shutdown(signal: string): void {
+  if (isShuttingDown) {
+    logger.warn({ signal }, 'Shutdown already in progress, ignoring duplicate signal');
+    return;
+  }
+  isShuttingDown = true;
   logger.info({ signal }, 'Received shutdown signal, closing HTTP server...');
   server.close(async (err) => {
     if (err) {

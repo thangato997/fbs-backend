@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Op, QueryTypes } from 'sequelize';
+import { Op, QueryTypes, Transaction } from 'sequelize';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { env } from '../../src/config/env.js';
 import { closeRedis, redis } from '../../src/config/redis.js';
@@ -375,6 +375,31 @@ describe.skipIf(!runDbTests)('BookingExpirationJob against MySQL and Redis (BE-1
     );
     expect(rows[0]?.status).toBe(BookingStatus.PENDING_PAYMENT);
     await redis.del(BOOKING_EXPIRATION_LOCK_KEY);
+  });
+
+  it('skips an overdue booking currently row-locked by another transaction (FOR UPDATE SKIP LOCKED) without blocking', async () => {
+    const startedAt = Date.now();
+    await sequelize.transaction(
+      { isolationLevel: Transaction.ISOLATION_LEVELS.READ_COMMITTED },
+      async (ipnTx) => {
+        await sequelize.query('SELECT id FROM bookings WHERE id = :id FOR UPDATE', {
+          replacements: { id: expiredBookingId },
+          type: QueryTypes.SELECT,
+          transaction: ipnTx,
+        });
+
+        const job = new BookingExpirationJob({ clock: () => testNow });
+        const result = await job.runOnce();
+
+        expect(result.lockAcquired).toBe(true);
+        expect(result.failedCount).toBe(0);
+      },
+    );
+
+    // Must not wait for innodb_lock_wait_timeout (default 50s).
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+    const stillPending = await Booking.findByPk(expiredBookingId);
+    expect(stillPending?.status).toBe(BookingStatus.PENDING_PAYMENT);
   });
 
   it('expires an overdue booking atomically, restores seats, releases its locked seats, decrements promotion and appends audit', async () => {

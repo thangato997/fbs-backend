@@ -139,7 +139,35 @@ export class BookingRepository extends BaseRepository<Booking> {
     return this.findOne({ idempotencyKey }, options);
   }
 
-  async findByIdForUpdate(id: number, transaction: Transaction): Promise<Booking | null> {
+  async findByIdForUpdate(
+    id: number,
+    transaction: Transaction,
+    options?: { skipLocked?: boolean },
+  ): Promise<Booking | null> {
+    if (options?.skipLocked) {
+      const sequelize = this.model.sequelize;
+      if (!sequelize) {
+        throw new Error('Booking model is not bound to a Sequelize instance');
+      }
+      // Sequelize v6 MysqlDialect omits supports.skipLocked and silently strips skipLocked: true
+      // from ORM queries; raw SQL guarantees MySQL 8.0 FOR UPDATE SKIP LOCKED (AGENTS.md §4).
+      const rows = await sequelize.query<Booking>(
+        `SELECT *
+         FROM bookings
+         WHERE id = :id
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        {
+          replacements: { id },
+          model: Booking,
+          mapToModel: true,
+          type: QueryTypes.SELECT,
+          transaction,
+        },
+      );
+      return rows[0] ?? null;
+    }
+
     return this.findById(id, {
       transaction,
       lock: transaction.LOCK.UPDATE,
@@ -151,17 +179,36 @@ export class BookingRepository extends BaseRepository<Booking> {
     limit: number,
     transaction: Transaction,
   ): Promise<Booking[]> {
-    return this.findAll({
-      where: {
-        status: BookingStatus.PENDING_PAYMENT,
-        ttlExpiresAt: { [Op.lt]: now },
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError(`Batch limit must be a positive integer, got: ${limit}`);
+    }
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('Booking model is not bound to a Sequelize instance');
+    }
+
+    // Sequelize v6 MysqlDialect does not set supports.skipLocked, so findAll({ skipLocked: true })
+    // silently emits plain FOR UPDATE. Explicit SQL enforces MySQL 8.0 FOR UPDATE SKIP LOCKED.
+    return sequelize.query<Booking>(
+      `SELECT id
+       FROM bookings
+       WHERE status = :status
+         AND ttl_expires_at < :now
+       ORDER BY ttl_expires_at ASC
+       LIMIT :limit
+       FOR UPDATE SKIP LOCKED`,
+      {
+        replacements: {
+          status: BookingStatus.PENDING_PAYMENT,
+          now,
+          limit,
+        },
+        model: Booking,
+        mapToModel: true,
+        type: QueryTypes.SELECT,
+        transaction,
       },
-      order: [['ttlExpiresAt', 'ASC']],
-      limit,
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-      skipLocked: true,
-    });
+    );
   }
 
   async countMemberBookingTabs(userId: number, now: Date): Promise<MemberBookingTabCounts> {

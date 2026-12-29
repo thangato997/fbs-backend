@@ -17,10 +17,12 @@ import {
 } from '../../src/database/index.js';
 import { sequelize } from '../../src/database/sequelize.js';
 
-const { scheduleMock, taskStopMock } = vi.hoisted(() => {
+const { scheduleMock, taskStopMock, taskDestroyMock } = vi.hoisted(() => {
   const stop = vi.fn();
+  const destroy = vi.fn();
   return {
     taskStopMock: stop,
+    taskDestroyMock: destroy,
     scheduleMock: vi.fn(),
   };
 });
@@ -135,11 +137,13 @@ describe('BookingExpirationJob (BE-11)', () => {
     redisEvalMock.mockReset();
     taskStopMock.mockReset();
     taskStopMock.mockResolvedValue(undefined);
+    taskDestroyMock.mockReset();
+    taskDestroyMock.mockResolvedValue(undefined);
     scheduleMock.mockReset();
     scheduleMock.mockReturnValue({
       start: vi.fn(),
       stop: taskStopMock,
-      destroy: vi.fn(),
+      destroy: taskDestroyMock,
     });
   });
 
@@ -176,7 +180,9 @@ describe('BookingExpirationJob (BE-11)', () => {
     const result = await job.runOnce();
 
     expect(result).toEqual({ lockAcquired: true, expiredCount: 1, failedCount: 0 });
-    expect(bookingRepository.findByIdForUpdate).toHaveBeenCalledWith(90012, TRANSACTION);
+    expect(bookingRepository.findByIdForUpdate).toHaveBeenCalledWith(90012, TRANSACTION, {
+      skipLocked: true,
+    });
     expect(bookingRepository.updateWhere).toHaveBeenCalledWith(
       { status: BookingStatus.EXPIRED },
       { id: 90012, status: BookingStatus.PENDING_PAYMENT },
@@ -321,8 +327,9 @@ describe('BookingExpirationJob (BE-11)', () => {
       expect.any(Function),
       expect.objectContaining({ noOverlap: true }),
     );
-    const scheduledCallback = scheduleMock.mock.calls[0]?.[1] as () => void;
-    scheduledCallback();
+    const scheduledCallback = scheduleMock.mock.calls[0]?.[1] as () => Promise<void>;
+    const callbackPromise = scheduledCallback();
+    expect(callbackPromise).toBeInstanceOf(Promise);
     expect(runSpy).toHaveBeenCalledTimes(1);
 
     let stopped = false;
@@ -332,9 +339,105 @@ describe('BookingExpirationJob (BE-11)', () => {
     await Promise.resolve();
     expect(stopped).toBe(false);
     expect(taskStopMock).toHaveBeenCalledTimes(1);
+    expect(taskDestroyMock).toHaveBeenCalledTimes(1);
 
     finishRun?.({ lockAcquired: true, expiredCount: 0, failedCount: 0 });
     await stopPromise;
+    await callbackPromise;
     expect(stopped).toBe(true);
+  });
+
+  it('breaks cleanly without looping when a full batch makes no progress (e.g. rows skipped via SKIP LOCKED)', async () => {
+    redisSetMock.mockResolvedValue('OK');
+    redisEvalMock.mockResolvedValue(1);
+    mockTransactions();
+    const findExpiredSpy = vi
+      .spyOn(bookingRepository, 'findExpiredPendingForUpdate')
+      .mockResolvedValue([{ id: 90012 } as never]);
+    const findByIdSpy = vi
+      .spyOn(bookingRepository, 'findByIdForUpdate')
+      .mockResolvedValue(null);
+    const job = new BookingExpirationJob({ batchSize: 1, clock: () => FIXED_NOW });
+
+    const result = await job.runOnce();
+
+    expect(result).toEqual({ lockAcquired: true, expiredCount: 0, failedCount: 0 });
+    expect(findExpiredSpy).toHaveBeenCalledTimes(1);
+    expect(findByIdSpy).toHaveBeenCalledWith(90012, TRANSACTION, { skipLocked: true });
+    expect(redisEvalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops processing remaining bookings in a batch when stop() is called during an active run', async () => {
+    redisSetMock.mockResolvedValue('OK');
+    redisEvalMock.mockResolvedValue(1);
+    mockTransactions();
+    setupExpirationScenario();
+    vi.spyOn(bookingRepository, 'findExpiredPendingForUpdate').mockResolvedValueOnce([
+      { id: 90012 } as never,
+      { id: 90013 } as never,
+    ]);
+    const job = new BookingExpirationJob({ batchSize: 2, clock: () => FIXED_NOW });
+    let resolveFirstLockEntered: (() => void) | undefined;
+    const firstLockEntered = new Promise<void>((resolve) => {
+      resolveFirstLockEntered = resolve;
+    });
+    let resolveFirstLock: (() => void) | undefined;
+    const firstLockGate = new Promise<void>((resolve) => {
+      resolveFirstLock = resolve;
+    });
+    const findByIdSpy = vi
+      .spyOn(bookingRepository, 'findByIdForUpdate')
+      .mockImplementationOnce(async () => {
+        resolveFirstLockEntered?.();
+        await firstLockGate;
+        return null;
+      });
+
+    job.start();
+    const scheduledCallback = scheduleMock.mock.calls[0]?.[1] as () => Promise<void>;
+    const runPromise = scheduledCallback();
+    await firstLockEntered;
+
+    const stopPromise = job.stop();
+    resolveFirstLock?.();
+    await stopPromise;
+    await runPromise;
+
+    expect(findByIdSpy).toHaveBeenCalledTimes(1);
+    expect(findByIdSpy).toHaveBeenCalledWith(90012, TRANSACTION, { skipLocked: true });
+  });
+
+  it('stops processing further batches once the Redis lock TTL budget is exhausted', async () => {
+    redisSetMock.mockResolvedValue('OK');
+    redisEvalMock.mockResolvedValue(1);
+    mockTransactions();
+    setupExpirationScenario();
+    const nowSpy = vi.spyOn(Date, 'now');
+    // lockAcquiredAtMs = 1000, lockTtlMs = 1000 -> budget = 800ms
+    nowSpy
+      .mockReturnValueOnce(1000) // lockAcquiredAtMs
+      .mockReturnValueOnce(1100) // while check before batch 1
+      .mockReturnValueOnce(1100) // for-loop check before candidate 1
+      .mockReturnValue(1900); // budget exceeded before batch 2
+
+    const findExpiredSpy = vi
+      .spyOn(bookingRepository, 'findExpiredPendingForUpdate')
+      .mockResolvedValue([{ id: 90012 } as never]);
+    const job = new BookingExpirationJob({
+      batchSize: 1,
+      lockTtlMs: 1000,
+      clock: () => FIXED_NOW,
+    });
+
+    const result = await job.runOnce();
+
+    expect(result).toEqual({ lockAcquired: true, expiredCount: 1, failedCount: 0 });
+    expect(findExpiredSpy).toHaveBeenCalledTimes(1);
+    expect(redisEvalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates constructor batchSize and lockTtlMs options', () => {
+    expect(() => new BookingExpirationJob({ batchSize: 0 })).toThrow(RangeError);
+    expect(() => new BookingExpirationJob({ lockTtlMs: 0 })).toThrow(RangeError);
   });
 });
