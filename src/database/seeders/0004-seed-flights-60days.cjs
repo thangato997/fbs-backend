@@ -1,5 +1,9 @@
 'use strict';
 
+function toUtcSqlDateTime(date) {
+  return date.toISOString().slice(0, 23).replace('T', ' ');
+}
+
 function buildSeatLayoutFromConfig(rawConfig) {
   const config = typeof rawConfig === 'string' ? JSON.parse(rawConfig) : rawConfig;
   const exitSet = new Set(config.exitRows || []);
@@ -113,7 +117,7 @@ module.exports = {
     // Kiểm tra các chuyến đã tồn tại để đảm bảo chạy lại lần 2 không trùng lặp
     const [existingRows] = await sequelize.query(
       `SELECT flight_number, departure_time FROM flights WHERE departure_time >= :startDate;`,
-      { replacements: { startDate: new Date(startDayUtc) } },
+      { replacements: { startDate: toUtcSqlDateTime(new Date(startDayUtc)) } },
     );
     const existingKeys = new Set(
       existingRows.map((r) => `${r.flight_number}_${new Date(r.departure_time).toISOString()}`),
@@ -177,8 +181,8 @@ module.exports = {
         const flightRecords = batch.map(({ _baseFare, ...rest }) => rest);
         await queryInterface.bulkInsert('flights', flightRecords, { transaction });
 
-        const minDep = batch[0].departure_time;
-        const maxDep = batch[batch.length - 1].departure_time;
+        const minDep = toUtcSqlDateTime(batch[0].departure_time);
+        const maxDep = toUtcSqlDateTime(batch[batch.length - 1].departure_time);
         const [insertedFlights] = await sequelize.query(
           `SELECT id, flight_number, departure_time FROM flights WHERE departure_time BETWEEN :minDep AND :maxDep;`,
           { replacements: { minDep, maxDep }, transaction },
