@@ -222,6 +222,17 @@ export class BookingSegmentRepository extends BaseRepository<BookingSegment> {
   }
 }
 
+const ACTIVE_INFANT_BOOKING_STATUSES: BookingStatus[] = [
+  BookingStatus.PENDING_PAYMENT,
+  BookingStatus.PAID_PENDING_TICKET,
+  BookingStatus.TICKETED,
+  BookingStatus.TICKETING_FAILED,
+  BookingStatus.SCHEDULE_CHANGED,
+  BookingStatus.CHANGE_REQUESTED,
+  BookingStatus.EXCHANGED,
+  BookingStatus.REFUND_REQUESTED,
+];
+
 export class BookingPassengerRepository extends BaseRepository<BookingPassenger> {
   constructor() {
     super(BookingPassenger);
@@ -233,6 +244,34 @@ export class BookingPassengerRepository extends BaseRepository<BookingPassenger>
       where: { bookingId },
       order: [['id', 'ASC']],
     });
+  }
+
+  async countActiveInfantsByFlight(
+    flightId: number,
+    transaction?: Transaction,
+  ): Promise<number> {
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('BookingPassenger model is not bound to a Sequelize instance');
+    }
+    const [row] = await sequelize.query<{ total: number | string }>(
+      `SELECT COUNT(DISTINCT bp.id) AS total
+       FROM booking_passengers AS bp
+       INNER JOIN booking_segments AS bs ON bs.booking_id = bp.booking_id
+       INNER JOIN bookings AS b ON b.id = bp.booking_id
+       WHERE bs.flight_id = :flightId
+         AND bp.passenger_type = 'INF'
+         AND b.status IN (:statuses)`,
+      {
+        replacements: {
+          flightId,
+          statuses: ACTIVE_INFANT_BOOKING_STATUSES,
+        },
+        type: QueryTypes.SELECT,
+        transaction,
+      },
+    );
+    return Number(row?.total ?? 0);
   }
 }
 

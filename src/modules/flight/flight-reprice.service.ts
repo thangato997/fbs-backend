@@ -79,10 +79,26 @@ export interface RepriceOptions {
   locale?: SupportedLocale;
   pricingConfig?: MvpFlightPricingConfig;
   clock?: Clock;
+  segmentFieldPrefix?: string;
 }
 
-interface ResolvedSegment {
-  input: RepriceSelectedSegmentInput;
+export type QuoteSegmentInput = Pick<RepriceSelectedSegmentInput, 'flightId' | 'fareClassId'>;
+
+export interface QuoteInput {
+  selectedSegments: QuoteSegmentInput[];
+  passengers: RepriceInput['passengers'];
+}
+
+export interface QuoteResult {
+  pricedSegments: PricedSegment[];
+  priceBreakdown: RepricePriceBreakdownDto;
+  isInternational: boolean;
+  locale: SupportedLocale;
+  now: Date;
+}
+
+export interface ResolvedSegment {
+  input: QuoteSegmentInput;
   flight: Flight;
   fareClass: FlightFareClass;
   airline: Airline;
@@ -99,7 +115,7 @@ interface UnitPriceBreakdown {
   unitTotalAllIn: number;
 }
 
-interface PricedSegment {
+export interface PricedSegment {
   resolved: ResolvedSegment;
   fareBreakdown: AllInFareBreakdown;
   unitPrices: {
@@ -115,6 +131,12 @@ function buildInvalidSegmentError(field: string, reason: string): AppError {
     code: 'VALIDATION_FAILED',
     details: [{ field, reason }],
   });
+}
+
+function formatSegmentField(prefix: string, index: number, key: 'flightId' | 'fareClassId'): string {
+  return prefix === 'selectedSegments'
+    ? `${prefix}.${index}.${key}`
+    : `${prefix}[${index}].${key}`;
 }
 
 function buildUnitPrices(params: {
@@ -349,13 +371,11 @@ export class FlightRepriceService {
     this.defaultClock = defaultClock;
   }
 
-  async reprice(
-    input: RepriceInput,
-    options: RepriceOptions = {},
-  ): Promise<RepriceDataDto> {
+  async quote(input: QuoteInput, options: RepriceOptions = {}): Promise<QuoteResult> {
     const locale = options.locale ?? 'vi';
     const pricingConfig = options.pricingConfig ?? getDefaultMvpPricingConfig();
     const now = (options.clock ?? this.defaultClock)();
+    const fieldPrefix = options.segmentFieldPrefix ?? 'selectedSegments';
 
     const uniqueFlightIds = Array.from(
       new Set(input.selectedSegments.map((segment) => segment.flightId)),
@@ -378,7 +398,7 @@ export class FlightRepriceService {
         const flight = flightById.get(selected.flightId);
         if (!flight) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceFlightNotFound', {
               lng: locale,
               flightId: selected.flightId,
@@ -388,7 +408,7 @@ export class FlightRepriceService {
 
         if (!ELIGIBLE_FLIGHT_STATUSES.has(flight.status)) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceFlightUnavailable', {
               lng: locale,
               flightId: selected.flightId,
@@ -401,7 +421,7 @@ export class FlightRepriceService {
         );
         if (!fareClass) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.fareClassId`,
+            formatSegmentField(fieldPrefix, index, 'fareClassId'),
             i18next.t('flight.errors.repriceFareClassNotFound', {
               lng: locale,
               fareClassId: selected.fareClassId,
@@ -418,7 +438,7 @@ export class FlightRepriceService {
           !arrivalAirport
         ) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceFlightUnavailable', {
               lng: locale,
               flightId: selected.flightId,
@@ -433,7 +453,7 @@ export class FlightRepriceService {
         const departureTime = new Date(flight.departureTime);
         if (!meetsSalesCutoff(departureTime, now, isInternational)) {
           throw buildInvalidSegmentError(
-            `selectedSegments.${index}.flightId`,
+            formatSegmentField(fieldPrefix, index, 'flightId'),
             i18next.t('flight.errors.repriceCutoffViolated', {
               lng: locale,
               flightId: selected.flightId,
@@ -487,6 +507,17 @@ export class FlightRepriceService {
     });
 
     const priceBreakdown = buildPriceBreakdown(pricedSegments, input.passengers);
+    const isInternational = resolvedSegments.some((segment) => segment.isInternational);
+
+    return { pricedSegments, priceBreakdown, isInternational, locale, now };
+  }
+
+  async reprice(
+    input: RepriceInput,
+    options: RepriceOptions = {},
+  ): Promise<RepriceDataDto> {
+    const { pricedSegments, priceBreakdown, isInternational, locale, now } =
+      await this.quote(input, options);
     const newTotalAmount = priceBreakdown.totalAllInAmount;
 
     const quotedTotalDecimal = input.selectedSegments.reduce(
@@ -495,10 +526,9 @@ export class FlightRepriceService {
     );
     const priceChanged = !new Decimal(newTotalAmount).eq(quotedTotalDecimal);
 
-    const isInternational = resolvedSegments.some((segment) => segment.isInternational);
-    const tokenSegments = resolvedSegments.map((segment) => ({
-      flightId: toSafeId(segment.flight.id),
-      fareClassId: toSafeId(segment.fareClass.id),
+    const tokenSegments = pricedSegments.map((priced) => ({
+      flightId: toSafeId(priced.resolved.flight.id),
+      fareClassId: toSafeId(priced.resolved.fareClass.id),
     }));
 
     const { token, expiresAt } = repriceTokenService.sign({

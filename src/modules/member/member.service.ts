@@ -197,7 +197,7 @@ export function derivePassengerType(dob: string, referenceDate = new Date()): Pa
   return PassengerType.ADT;
 }
 
-function addMonthsClamped(dateOnly: string, months: number): string {
+export function addMonthsClamped(dateOnly: string, months: number): string {
   const [yearPart, monthPart, dayPart] = dateOnly.split('-').map(Number);
   if (yearPart === undefined || monthPart === undefined || dayPart === undefined) {
     return dateOnly;
@@ -221,7 +221,7 @@ export function isPassportValidForSixMonths(
   return passportExpiry >= addMonthsClamped(today, 6);
 }
 
-function toFullNameIata(lastName: string, firstName: string): string {
+export function toFullNameIata(lastName: string, firstName: string): string {
   return `${lastName} ${firstName}`.trim().replace(/\s+/g, ' ');
 }
 
