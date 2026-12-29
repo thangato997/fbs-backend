@@ -1,0 +1,48 @@
+# Git & CI
+.git
+.github
+.gitattributes
+.gitignore
+.gitmodules
+.agents
+
+# Dependencies & build artifacts
+node_modules
+dist
+build
+coverage
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+
+# Logs & runtime storage
+logs
+storage
+*.log
+
+# Tests, tooling & metadata
+tests
+.postman
+postman
+specs
+graphify-out
+eslint.config.mjs
+vitest.config.ts
+tsconfig.typecheck.json
+.editorconfig
+.nvmrc
+*.md
+
+# Docker & OS metadata
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+.DS_Store
+Thumbs.db
+*.swp
+
+# Keep only OpenAPI spec from docs/ submodule for Swagger UI (/api-docs)
+docs/*
+!docs/openapi.yaml
