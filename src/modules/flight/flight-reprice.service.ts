@@ -81,8 +81,23 @@ export interface RepriceOptions {
   clock?: Clock;
 }
 
-interface ResolvedSegment {
-  input: RepriceSelectedSegmentInput;
+export type QuoteSegmentInput = Pick<RepriceSelectedSegmentInput, 'flightId' | 'fareClassId'>;
+
+export interface QuoteInput {
+  selectedSegments: QuoteSegmentInput[];
+  passengers: RepriceInput['passengers'];
+}
+
+export interface QuoteResult {
+  pricedSegments: PricedSegment[];
+  priceBreakdown: RepricePriceBreakdownDto;
+  isInternational: boolean;
+  locale: SupportedLocale;
+  now: Date;
+}
+
+export interface ResolvedSegment {
+  input: QuoteSegmentInput;
   flight: Flight;
   fareClass: FlightFareClass;
   airline: Airline;
@@ -99,7 +114,7 @@ interface UnitPriceBreakdown {
   unitTotalAllIn: number;
 }
 
-interface PricedSegment {
+export interface PricedSegment {
   resolved: ResolvedSegment;
   fareBreakdown: AllInFareBreakdown;
   unitPrices: {
@@ -349,10 +364,7 @@ export class FlightRepriceService {
     this.defaultClock = defaultClock;
   }
 
-  async reprice(
-    input: RepriceInput,
-    options: RepriceOptions = {},
-  ): Promise<RepriceDataDto> {
+  async quote(input: QuoteInput, options: RepriceOptions = {}): Promise<QuoteResult> {
     const locale = options.locale ?? 'vi';
     const pricingConfig = options.pricingConfig ?? getDefaultMvpPricingConfig();
     const now = (options.clock ?? this.defaultClock)();
@@ -487,6 +499,17 @@ export class FlightRepriceService {
     });
 
     const priceBreakdown = buildPriceBreakdown(pricedSegments, input.passengers);
+    const isInternational = resolvedSegments.some((segment) => segment.isInternational);
+
+    return { pricedSegments, priceBreakdown, isInternational, locale, now };
+  }
+
+  async reprice(
+    input: RepriceInput,
+    options: RepriceOptions = {},
+  ): Promise<RepriceDataDto> {
+    const { pricedSegments, priceBreakdown, isInternational, locale, now } =
+      await this.quote(input, options);
     const newTotalAmount = priceBreakdown.totalAllInAmount;
 
     const quotedTotalDecimal = input.selectedSegments.reduce(
@@ -495,10 +518,9 @@ export class FlightRepriceService {
     );
     const priceChanged = !new Decimal(newTotalAmount).eq(quotedTotalDecimal);
 
-    const isInternational = resolvedSegments.some((segment) => segment.isInternational);
-    const tokenSegments = resolvedSegments.map((segment) => ({
-      flightId: toSafeId(segment.flight.id),
-      fareClassId: toSafeId(segment.fareClass.id),
+    const tokenSegments = pricedSegments.map((priced) => ({
+      flightId: toSafeId(priced.resolved.flight.id),
+      fareClassId: toSafeId(priced.resolved.fareClass.id),
     }));
 
     const { token, expiresAt } = repriceTokenService.sign({

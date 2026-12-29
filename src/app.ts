@@ -12,7 +12,7 @@ import { requestIdMiddleware } from './middlewares/requestId.js';
 import { requestLoggerMiddleware } from './middlewares/requestLogger.js';
 import { adminRouter } from './modules/admin/index.js';
 import { authRouter } from './modules/auth/index.js';
-import { bookingRouter } from './modules/booking/index.js';
+import { createBookingRouter } from './modules/booking/index.js';
 import { commonRouter } from './modules/common/common.routes.js';
 import {
   airportRouter,
@@ -57,7 +57,10 @@ export function createApp(options?: CreateAppOptions): Express {
   );
   apiV1.use('/public/airports', airportRouter);
   apiV1.use('/public/flights', createFlightRouter({ pricingConfig: options?.flightPricingConfig }));
-  apiV1.use('/public/bookings', bookingRouter);
+  apiV1.use(
+    '/public/bookings',
+    createBookingRouter({ pricingConfig: options?.flightPricingConfig }),
+  );
   apiV1.use('/payments', paymentRouter);
   apiV1.use('/admin', authenticateJwt, adminRouter);
 

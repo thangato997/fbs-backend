@@ -53,6 +53,23 @@
       "repriceTokenInvalid": "Reprice token không hợp lệ."
     }
   },
+  "booking": {
+    "errors": {
+      "idempotencyKeyRequired": "Thiếu header Idempotency-Key (UUIDv4).",
+      "idempotencyKeyInvalid": "Header Idempotency-Key phải là UUIDv4 hợp lệ.",
+      "duplicateTempId": "Mã tạm hành khách {{tempId}} bị trùng.",
+      "passengerAgeMismatch": "Độ tuổi không khớp với nhóm {{type}} tại ngày khởi hành {{date}} (BR-01).",
+      "infantAccompanyingAdtInvalid": "Em bé phải đi cùng một người lớn (ADT) trong cùng đơn đặt chỗ (BR-02).",
+      "infantAccompanyingAdtDuplicate": "Người lớn {{tempId}} đã đi cùng một em bé khác (BR-02).",
+      "passportRequired": "Bay quốc tế bắt buộc có số hộ chiếu và hạn hộ chiếu (BR-07).",
+      "passportExpiryTooSoon": "Hộ chiếu phải còn hạn đến ít nhất {{date}} (BR-07).",
+      "segmentsMismatchToken": "Danh sách chặng bay không khớp với reprice token.",
+      "passengerCountMismatchToken": "Số lượng hành khách không khớp với reprice token.",
+      "sessionIdRequired": "Cần sessionId khi chọn ghế để giữ chỗ.",
+      "seatFlightNotInBooking": "Ghế được chọn không thuộc chặng bay trong đơn.",
+      "seatPassengerNotFound": "Ghế được chọn trỏ tới hành khách không tồn tại trong đơn."
+    }
+  },
   "member": {
     "bookingStatus": {
       "DRAFT": "Bản nháp",

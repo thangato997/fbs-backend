@@ -37,6 +37,14 @@ export const authenticateJwt: RequestHandler = asyncHandler(async (req: Request,
   next();
 });
 
+export const optionalAuthenticateJwt: RequestHandler = (req, res, next) => {
+  if (!req.header('authorization')) {
+    next();
+    return;
+  }
+  authenticateJwt(req, res, next);
+};
+
 export function requireRoles(...allowedRoles: UserRole[]): RequestHandler {
   return (req: Request, _res: Response, next: NextFunction): void => {
     if (!req.user) {

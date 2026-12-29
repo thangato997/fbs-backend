@@ -53,6 +53,23 @@
       "repriceTokenInvalid": "Reprice token is invalid."
     }
   },
+  "booking": {
+    "errors": {
+      "idempotencyKeyRequired": "The Idempotency-Key header (UUIDv4) is required.",
+      "idempotencyKeyInvalid": "The Idempotency-Key header must be a valid UUIDv4.",
+      "duplicateTempId": "Passenger temp ID {{tempId}} is duplicated.",
+      "passengerAgeMismatch": "Age does not match the {{type}} category on departure date {{date}} (BR-01).",
+      "infantAccompanyingAdtInvalid": "An infant must travel with an adult (ADT) in the same booking (BR-02).",
+      "infantAccompanyingAdtDuplicate": "Adult {{tempId}} is already accompanying another infant (BR-02).",
+      "passportRequired": "International flights require a passport number and expiry date (BR-07).",
+      "passportExpiryTooSoon": "The passport must be valid until at least {{date}} (BR-07).",
+      "segmentsMismatchToken": "The flight segments do not match the reprice token.",
+      "passengerCountMismatchToken": "The passenger counts do not match the reprice token.",
+      "sessionIdRequired": "A sessionId is required when selecting seats.",
+      "seatFlightNotInBooking": "The selected seat does not belong to a flight in this booking.",
+      "seatPassengerNotFound": "The selected seat references a passenger that is not in this booking."
+    }
+  },
   "member": {
     "bookingStatus": {
       "DRAFT": "Draft",
