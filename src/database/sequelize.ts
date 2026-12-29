@@ -3,6 +3,9 @@ import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { initModels } from './models/index.js';
 
+const allowPublicKeyRetrieval =
+  env.DB_ALLOW_PUBLIC_KEY_RETRIEVAL ?? env.NODE_ENV !== 'production';
+
 export const sequelize = new Sequelize(env.DB_NAME, env.DB_USER, env.DB_PASSWORD, {
   host: env.DB_HOST,
   port: env.DB_PORT,
@@ -11,6 +14,7 @@ export const sequelize = new Sequelize(env.DB_NAME, env.DB_USER, env.DB_PASSWORD
   dialectOptions: {
     decimalNumbers: false,
     dateStrings: false,
+    ...(allowPublicKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
   },
   define: {
     charset: 'utf8mb4',
