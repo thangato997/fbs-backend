@@ -10,18 +10,24 @@ wait_for_db() {
     const net = require("node:net");
     const host = process.env.DB_HOST || "localhost";
     const port = Number(process.env.DB_PORT || 3306);
-    const maxAttempts = Number(process.env.DB_WAIT_MAX_ATTEMPTS || 30);
+    const parsedMax = Number(process.env.DB_WAIT_MAX_ATTEMPTS);
+    const maxAttempts = Number.isInteger(parsedMax) && parsedMax > 0 ? parsedMax : 30;
     let attempt = 0;
 
     function tryConnect() {
       attempt += 1;
+      let settled = false;
       const socket = net.connect({ host, port });
       socket.setTimeout(1000);
       socket.once("connect", () => {
+        if (settled) return;
+        settled = true;
         socket.destroy();
         process.exit(0);
       });
       const retry = () => {
+        if (settled) return;
+        settled = true;
         socket.destroy();
         if (attempt >= maxAttempts) {
           console.error(`[entrypoint] MySQL TCP ${host}:${port} not reachable after ${maxAttempts} attempts`);

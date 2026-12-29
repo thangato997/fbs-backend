@@ -175,6 +175,54 @@ describe('parseEnv production fail-fast guardrails', () => {
   });
 });
 
+describe('sequelize-cli config.cjs DB_ALLOW_PUBLIC_KEY_RETRIEVAL parity', () => {
+  const originalEnv = { ...process.env };
+  const configPath = new URL('../../src/database/config.cjs', import.meta.url);
+
+  async function loadConfig(overrides: Record<string, string | undefined>) {
+    process.env = { ...originalEnv };
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+    vi.resetModules();
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const resolved = require.resolve(configPath.pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+    delete require.cache[resolved];
+    return require(resolved) as {
+      development: { dialectOptions: { allowPublicKeyRetrieval?: boolean } };
+      production: { dialectOptions: { allowPublicKeyRetrieval?: boolean } };
+    };
+  }
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+  });
+
+  it('falls back to !isProduction on blank/missing value and rejects invalid values', async () => {
+    const devBlank = await loadConfig({ NODE_ENV: 'development', DB_ALLOW_PUBLIC_KEY_RETRIEVAL: '   ' });
+    expect(devBlank.development.dialectOptions.allowPublicKeyRetrieval).toBe(true);
+
+    const devFalse = await loadConfig({ NODE_ENV: 'development', DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'false' });
+    expect(devFalse.development.dialectOptions.allowPublicKeyRetrieval).toBeUndefined();
+
+    const prodBlank = await loadConfig({
+      NODE_ENV: 'production',
+      DB_PASSWORD: 'strong-prod-password',
+      DB_ALLOW_PUBLIC_KEY_RETRIEVAL: '',
+    });
+    expect(prodBlank.production.dialectOptions.allowPublicKeyRetrieval).toBeUndefined();
+
+    await expect(
+      loadConfig({ NODE_ENV: 'development', DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'yes' }),
+    ).rejects.toThrow(/DB_ALLOW_PUBLIC_KEY_RETRIEVAL/);
+  });
+});
+
 describe('DTO precision helpers', () => {
   it('converts DECIMAL strings to rounded integer VND', () => {
     expect(toVndNumber('1690000.00')).toBe(1690000);
