@@ -25,10 +25,11 @@ const envSchema = z
     DB_PASSWORD: z.string().default('fbs_pass'),
     DB_ALLOW_PUBLIC_KEY_RETRIEVAL: z.preprocess(
       (val) => {
-        if (val === undefined || (typeof val === 'string' && val.trim() === '')) return undefined;
-        if (val === true || val === 'true') return true;
-        if (val === false || val === 'false') return false;
-        return val;
+        const normalized = typeof val === 'string' ? val.trim() : val;
+        if (normalized === undefined || normalized === '') return undefined;
+        if (normalized === true || normalized === 'true') return true;
+        if (normalized === false || normalized === 'false') return false;
+        return normalized;
       },
       z.boolean().optional(),
     ),

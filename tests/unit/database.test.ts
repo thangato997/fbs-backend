@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { Op, QueryTypes, type Options, type Transaction } from 'sequelize';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseEnv } from '../../src/config/env.js';
@@ -169,7 +170,9 @@ describe('parseEnv production fail-fast guardrails', () => {
 
   it('parses DB_ALLOW_PUBLIC_KEY_RETRIEVAL boolean strings and rejects invalid values', () => {
     expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'true' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBe(true);
+    expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: ' true ' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBe(true);
     expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'false' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBe(false);
+    expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: ' false ' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBe(false);
     expect(parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: '  ' }).DB_ALLOW_PUBLIC_KEY_RETRIEVAL).toBeUndefined();
     expect(() => parseEnv({ DB_ALLOW_PUBLIC_KEY_RETRIEVAL: 'yes' })).toThrow(/DB_ALLOW_PUBLIC_KEY_RETRIEVAL/);
   });
@@ -191,7 +194,7 @@ describe('sequelize-cli config.cjs DB_ALLOW_PUBLIC_KEY_RETRIEVAL parity', () => 
     vi.resetModules();
     const { createRequire } = await import('node:module');
     const require = createRequire(import.meta.url);
-    const resolved = require.resolve(configPath.pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+    const resolved = require.resolve(fileURLToPath(configPath));
     delete require.cache[resolved];
     return require(resolved) as {
       development: { dialectOptions: { allowPublicKeyRetrieval?: boolean } };

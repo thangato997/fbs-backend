@@ -4,7 +4,6 @@ set -eu
 wait_for_db() {
   host="${DB_HOST:-localhost}"
   port="${DB_PORT:-3306}"
-  max_attempts="${DB_WAIT_MAX_ATTEMPTS:-30}"
   echo "[entrypoint] Waiting for MySQL TCP at ${host}:${port}..."
   node -e '
     const net = require("node:net");
