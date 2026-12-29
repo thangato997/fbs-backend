@@ -1,5 +1,7 @@
 import { literal, Op, QueryTypes, where, type Transaction, type WhereOptions } from 'sequelize';
+import { toSafeId } from '../dto.js';
 import {
+  AncillaryType,
   Booking,
   BookingAncillary,
   BookingPassenger,
@@ -28,6 +30,11 @@ export interface MemberBookingTabCounts {
   UPCOMING: number;
   COMPLETED: number;
   CANCELLED: number;
+}
+
+export interface ExpiredBookingCandidate {
+  id: number;
+  ttlExpiresAt: Date;
 }
 
 function sqlStatusList(statuses: BookingStatus[]): string {
@@ -138,7 +145,35 @@ export class BookingRepository extends BaseRepository<Booking> {
     return this.findOne({ idempotencyKey }, options);
   }
 
-  async findByIdForUpdate(id: number, transaction: Transaction): Promise<Booking | null> {
+  async findByIdForUpdate(
+    id: number,
+    transaction: Transaction,
+    options?: { skipLocked?: boolean },
+  ): Promise<Booking | null> {
+    if (options?.skipLocked) {
+      const sequelize = this.model.sequelize;
+      if (!sequelize) {
+        throw new Error('Booking model is not bound to a Sequelize instance');
+      }
+      // Sequelize v6 MysqlDialect omits supports.skipLocked and silently strips skipLocked: true
+      // from ORM queries; raw SQL guarantees MySQL 8.0 FOR UPDATE SKIP LOCKED (AGENTS.md §4).
+      const rows = await sequelize.query<Booking>(
+        `SELECT *
+         FROM bookings
+         WHERE id = :id
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        {
+          replacements: { id },
+          model: Booking,
+          mapToModel: true,
+          type: QueryTypes.SELECT,
+          transaction,
+        },
+      );
+      return rows[0] ?? null;
+    }
+
     return this.findById(id, {
       transaction,
       lock: transaction.LOCK.UPDATE,
@@ -149,18 +184,49 @@ export class BookingRepository extends BaseRepository<Booking> {
     now: Date,
     limit: number,
     transaction: Transaction,
-  ): Promise<Booking[]> {
-    return this.findAll({
-      where: {
-        status: BookingStatus.PENDING_PAYMENT,
-        ttlExpiresAt: { [Op.lt]: now },
+    cursor?: ExpiredBookingCandidate,
+  ): Promise<ExpiredBookingCandidate[]> {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError(`Batch limit must be a positive integer, got: ${limit}`);
+    }
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('Booking model is not bound to a Sequelize instance');
+    }
+
+    // Sequelize v6 MysqlDialect does not set supports.skipLocked, so findAll({ skipLocked: true })
+    // silently emits plain FOR UPDATE. Explicit SQL enforces MySQL 8.0 FOR UPDATE SKIP LOCKED.
+    // Compares against :now (UTC app clock, matching BE-10 ttlExpiresAt calculation) for parity
+    // and deterministic tests; InnoDB appends PK `id` to idx_bookings_status_ttl so the keyset
+    // cursor `(ttl_expires_at, id)` stays index-ordered and skips poison-pill rows.
+    const cursorClause = cursor
+      ? 'AND (ttl_expires_at, id) > (:cursorTtl, :cursorId)'
+      : '';
+    const rows = await sequelize.query<{ id: number | string; ttl_expires_at: Date | string }>(
+      `SELECT id, ttl_expires_at
+       FROM bookings
+       WHERE status = :status
+         AND ttl_expires_at < :now
+         ${cursorClause}
+       ORDER BY ttl_expires_at ASC, id ASC
+       LIMIT :limit
+       FOR UPDATE SKIP LOCKED`,
+      {
+        replacements: {
+          status: BookingStatus.PENDING_PAYMENT,
+          now,
+          limit,
+          ...(cursor ? { cursorTtl: cursor.ttlExpiresAt, cursorId: cursor.id } : {}),
+        },
+        type: QueryTypes.SELECT,
+        transaction,
       },
-      order: [['ttlExpiresAt', 'ASC']],
-      limit,
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-      skipLocked: true,
-    });
+    );
+    return rows.map((row) => ({
+      id: toSafeId(row.id),
+      ttlExpiresAt:
+        row.ttl_expires_at instanceof Date ? row.ttl_expires_at : new Date(row.ttl_expires_at),
+    }));
   }
 
   async countMemberBookingTabs(userId: number, now: Date): Promise<MemberBookingTabCounts> {
@@ -288,6 +354,25 @@ export class TicketRepository extends BaseRepository<Ticket> {
 export class BookingAncillaryRepository extends BaseRepository<BookingAncillary> {
   constructor() {
     super(BookingAncillary);
+  }
+
+  async findSeatAncillariesByBookingSegmentIds(
+    bookingSegmentIds: number[],
+    options?: QueryOptions,
+  ): Promise<BookingAncillary[]> {
+    const uniqueIds = Array.from(new Set(bookingSegmentIds));
+    if (uniqueIds.length === 0) {
+      return [];
+    }
+
+    return this.findAll({
+      ...options,
+      where: {
+        bookingSegmentId: { [Op.in]: uniqueIds },
+        ancillaryType: AncillaryType.SEAT,
+      },
+      order: [['id', 'ASC']],
+    });
   }
 }
 

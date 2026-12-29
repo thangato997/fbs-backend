@@ -421,6 +421,58 @@ export class SeatInventoryRepository extends BaseRepository<SeatInventory> {
     seat.status = nextStatus;
     return seat.save({ transaction });
   }
+
+  async findByFlightSeatPairs(
+    pairs: Array<{ flightId: number; seatNumber: string }>,
+    options?: QueryOptions,
+  ): Promise<SeatInventory[]> {
+    const uniquePairs = Array.from(
+      new Map(pairs.map((pair) => [`${pair.flightId}:${pair.seatNumber}`, pair])).values(),
+    );
+    if (uniquePairs.length === 0) {
+      return [];
+    }
+
+    return this.findAll({
+      ...options,
+      where: {
+        [Op.or]: uniquePairs.map((pair) => ({
+          flightId: pair.flightId,
+          seatNumber: pair.seatNumber,
+        })),
+      },
+      order: [['id', 'ASC']],
+    });
+  }
+
+  /**
+   * Atomically releases a held seat (`LOCKED -> AVAILABLE`) and bumps the optimistic version.
+   * Returns true iff exactly one LOCKED row was updated.
+   */
+  async releaseLockedSeat(seatInventoryId: number, transaction: Transaction): Promise<boolean> {
+    const sequelize = this.model.sequelize;
+    if (!sequelize) {
+      throw new Error('SeatInventory model is not bound to a Sequelize instance');
+    }
+
+    const [, metadata] = await sequelize.query(
+      `UPDATE seat_inventories
+       SET status = :availableStatus,
+           version = version + 1
+       WHERE id = :id
+         AND status = :lockedStatus`,
+      {
+        replacements: {
+          id: seatInventoryId,
+          availableStatus: SeatStatus.AVAILABLE,
+          lockedStatus: SeatStatus.LOCKED,
+        },
+        type: QueryTypes.UPDATE,
+        transaction,
+      },
+    );
+    return Number(metadata) === 1;
+  }
 }
 
 export const airlineRepository = new AirlineRepository();
