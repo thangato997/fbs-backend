@@ -45,4 +45,9 @@ export const publicPaymentRouter = createPublicPaymentRouter();
 export const paymentWebhookRouter = createPaymentWebhookRouter();
 
 export { PaymentController } from './payment.controller.js';
-export { PaymentService, type InitiatePaymentDataDto, type VnpayConfig } from './payment.service.js';
+export {
+  PaymentService,
+  type InitiatePaymentDataDto,
+  type PaymentServiceOptions,
+  type VnpayConfig,
+} from './payment.service.js';

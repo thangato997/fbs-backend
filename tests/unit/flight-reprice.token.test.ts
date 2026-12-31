@@ -39,6 +39,7 @@ function expectAppError(
 function buildProdEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
     NODE_ENV: 'production',
+    FRONTEND_URL: 'https://fbs-web.vn',
     ENCRYPTION_KEY: 'a'.repeat(64),
     DB_PASSWORD: 'strong-prod-password',
     JWT_ACCESS_SECRET: 'prod-access-secret-value-at-least-32-chars',

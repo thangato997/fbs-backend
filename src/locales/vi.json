@@ -89,7 +89,8 @@
       "missingWebhookField": "Thiếu trường bắt buộc trong webhook: {{field}}.",
       "invalidWebhookSignature": "Chữ ký webhook không hợp lệ.",
       "transactionNotFound": "Không tìm thấy giao dịch {{transactionRef}}.",
-      "amountMismatch": "Số tiền thanh toán không khớp với tổng tiền đơn hàng."
+      "amountMismatch": "Số tiền thanh toán không khớp với tổng tiền đơn hàng.",
+      "returnUrlNotAllowed": "Địa chỉ returnUrl không thuộc danh sách tên miền được phép."
     }
   },
   "member": {

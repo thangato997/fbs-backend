@@ -6,6 +6,7 @@ import { createApp } from '../../src/app.js';
 import { env } from '../../src/config/env.js';
 import {
   auditLogRepository,
+  type AuditLog,
   type Booking,
   bookingRepository,
   BookingStatus,
@@ -23,7 +24,7 @@ import { signVnpayParams, verifyVnpaySignature } from '../../src/modules/payment
 
 const FIXED_NOW = new Date('2027-02-20T00:00:00.000Z');
 const TTL_EXPIRES_AT = new Date('2027-02-20T00:15:00.000Z');
-const RETURN_URL = 'https://fbs-web.vn/booking/result/VX8K9P';
+const RETURN_URL = `${new URL(env.FRONTEND_URL).origin}/booking/result/VX8K9P`;
 const IDEMPOTENCY_KEY = '550e8400-e29b-41d4-a716-446655440000';
 const SECOND_IDEMPOTENCY_KEY = '660e8400-e29b-41d4-a716-446655440001';
 const TRANSACTION = { LOCK: { UPDATE: 'UPDATE' } } as unknown as Transaction;
@@ -142,8 +143,11 @@ describe('VNPay Sandbox payment initiation & IPN (BE-12)', () => {
       if (!booking) {
         return 0;
       }
-      const targetId = Number((where as { id?: number | string }).id);
-      if (booking.id !== targetId) {
+      const typedWhere = where as { id?: number | string; status?: BookingStatus };
+      if (booking.id !== Number(typedWhere.id)) {
+        return 0;
+      }
+      if (typedWhere.status !== undefined && booking.status !== typedWhere.status) {
         return 0;
       }
       Object.assign(booking, values as Record<string, unknown>);
@@ -199,6 +203,16 @@ describe('VNPay Sandbox payment initiation & IPN (BE-12)', () => {
       audits.push(data as unknown as Record<string, unknown>);
       return {} as never;
     });
+    vi.spyOn(auditLogRepository, 'findByEntity').mockImplementation(
+      async (entityName, entityId) => {
+        return audits
+          .filter(
+            (entry) =>
+              entry.entityName === entityName && Number(entry.entityId) === Number(entityId),
+          )
+          .reverse() as unknown as AuditLog[];
+      },
+    );
   }
 
   function seedPayment(overrides: Partial<PaymentRow> = {}): PaymentRow {
@@ -466,13 +480,13 @@ describe('VNPay Sandbox payment initiation & IPN (BE-12)', () => {
       expect(payments).toHaveLength(0);
     });
 
-    it('returns 400 when the booking does not exist and 409 when its status is not PENDING_PAYMENT', async () => {
+    it('returns 400 BOOKING_NOT_FOUND when the booking does not exist and 409 when its status is not PENDING_PAYMENT', async () => {
       const missingBooking = await request(app)
         .post(INITIATE_PATH)
         .set('Idempotency-Key', IDEMPOTENCY_KEY)
         .send(initiateBody({ bookingId: 99999 }));
       expect(missingBooking.status).toBe(400);
-      expect(missingBooking.body.error.code).toBe('VALIDATION_FAILED');
+      expect(missingBooking.body.error.code).toBe('BOOKING_NOT_FOUND');
       expect(missingBooking.body.error.details[0].field).toBe('bookingId');
 
       booking = createBookingRow({ status: BookingStatus.PAID_PENDING_TICKET });
@@ -519,6 +533,166 @@ describe('VNPay Sandbox payment initiation & IPN (BE-12)', () => {
       expect(response.body.error.code).toBe('VALIDATION_FAILED');
       expect(response.body.error.details[0].field).toBe('bookingId');
       expect(payments).toHaveLength(0);
+    });
+
+    it('returns 410 TTL_EXPIRED when replaying a PENDING payment after TTL expiry', async () => {
+      const first = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody());
+      expect(first.status).toBe(200);
+
+      booking = createBookingRow({ status: BookingStatus.EXPIRED });
+      const replayExpired = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody());
+      expect(replayExpired.status).toBe(410);
+      expect(replayExpired.body.error.code).toBe('TTL_EXPIRED');
+
+      booking = createBookingRow({
+        status: BookingStatus.PENDING_PAYMENT,
+        ttlExpiresAt: new Date(FIXED_NOW.getTime() - 1000),
+      });
+      const replayElapsed = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody());
+      expect(replayElapsed.status).toBe(410);
+      expect(replayElapsed.body.error.code).toBe('TTL_EXPIRED');
+    });
+
+    it('returns 409 IDEMPOTENCY_CONFLICT when replaying with a different returnUrl or vatInvoice', async () => {
+      const first = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody());
+      expect(first.status).toBe(200);
+
+      const diffReturnUrl = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody({ returnUrl: `${RETURN_URL}?other=1` }));
+      expect(diffReturnUrl.status).toBe(409);
+      expect(diffReturnUrl.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+
+      const diffVat = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(
+          initiateBody({
+            vatInvoice: {
+              required: true,
+              taxCode: '0312456789',
+              companyName: 'ABC',
+              address: '123 Street',
+              email: 'tax@abc.vn',
+            },
+          }),
+        );
+      expect(diffVat.status).toBe(409);
+      expect(diffVat.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    });
+
+    it('uses an immutable requestFingerprint so later VAT mutations do not break replay', async () => {
+      const vatInvoice = {
+        required: true,
+        taxCode: '0312456789',
+        companyName: 'ABC',
+        address: '123 Street',
+        email: 'tax@abc.vn',
+      };
+      const first = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody({ vatInvoice }));
+      expect(first.status).toBe(200);
+      expect(booking?.vatInvoiceInfo).toMatchObject({ taxCode: '0312456789' });
+
+      // A second payment attempt clears VAT on the booking.
+      const second = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', SECOND_IDEMPOTENCY_KEY)
+        .send(initiateBody({ vatInvoice: { required: false } }));
+      expect(second.status).toBe(200);
+      expect(booking?.vatInvoiceInfo).toBeNull();
+
+      // Replaying K1 with its original payload still succeeds (no false 409).
+      const replaySame = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody({ vatInvoice }));
+      expect(replaySame.status).toBe(200);
+      expect(replaySame.body.data.paymentId).toBe(first.body.data.paymentId);
+
+      // Replaying K1 with vatInvoice omitted is rejected (no false 200).
+      const replayOmitted = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody());
+      expect(replayOmitted.status).toBe(409);
+      expect(replayOmitted.body.error.code).toBe('IDEMPOTENCY_CONFLICT');
+    });
+
+    it('replays a SUCCESS payment with paymentUrl: null even after booking leaves PENDING_PAYMENT', async () => {
+      seedPayment({ status: PaymentStatus.SUCCESS, paidAt: FIXED_NOW });
+      booking = createBookingRow({ status: BookingStatus.PAID_PENDING_TICKET });
+
+      const replay = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody());
+      expect(replay.status).toBe(200);
+      expect(replay.body.data.status).toBe('SUCCESS');
+      expect(replay.body.data.paymentUrl).toBeNull();
+    });
+
+    it('clears existing vatInvoiceInfo when vatInvoice.required is false', async () => {
+      booking = createBookingRow({
+        vatInvoiceInfo: {
+          taxCode: '0312456789',
+          companyName: 'OLD CO',
+          address: 'Old Address',
+          email: 'old@co.vn',
+        },
+      });
+      const response = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody({ vatInvoice: { required: false, email: '' } }));
+
+      expect(response.status).toBe(200);
+      expect(booking.vatInvoiceInfo).toBeNull();
+    });
+
+    it('rejects untrusted returnUrl origins and supports Accept-Language: en and bank code mappings', async () => {
+      const untrusted = await request(app)
+        .post(INITIATE_PATH)
+        .set('Accept-Language', 'en')
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody({ returnUrl: 'https://evil.example/callback' }));
+      expect(untrusted.status).toBe(400);
+      expect(untrusted.body.error.code).toBe('VALIDATION_FAILED');
+      expect(untrusted.body.error.details[0].field).toBe('returnUrl');
+      expect(untrusted.body.error.details[0].reason).toMatch(/origin is not allowed/i);
+
+      const napas = await request(app)
+        .post(INITIATE_PATH)
+        .set('Accept-Language', 'en')
+        .set('Idempotency-Key', IDEMPOTENCY_KEY)
+        .send(initiateBody({ paymentMethod: 'NAPAS_ATM' }));
+      expect(napas.status).toBe(200);
+      const napasUrl = new URL(napas.body.data.paymentUrl as string);
+      expect(napasUrl.searchParams.get('vnp_BankCode')).toBe('VNBANK');
+      expect(napasUrl.searchParams.get('vnp_Locale')).toBe('en');
+
+      const card = await request(app)
+        .post(INITIATE_PATH)
+        .set('Idempotency-Key', SECOND_IDEMPOTENCY_KEY)
+        .send(initiateBody({ paymentMethod: 'CARD_INTL' }));
+      expect(card.status).toBe(200);
+      const cardUrl = new URL(card.body.data.paymentUrl as string);
+      expect(cardUrl.searchParams.get('vnp_BankCode')).toBe('INTCARD');
     });
   });
 
@@ -712,6 +886,58 @@ describe('VNPay Sandbox payment initiation & IPN (BE-12)', () => {
       expect(momoResponse.body.error.code).toBe('VALIDATION_FAILED');
       expect(momoResponse.body.error.details[0].field).toBe('gateway');
     });
+
+    it('rejects mismatched payment.amount even when callback matches booking.grandTotal', async () => {
+      booking = createBookingRow({ grandTotal: '1800000.00' });
+      const payment = seedPayment({ amount: '2030000.00' });
+
+      const response = await request(app)
+        .post(WEBHOOK_POST_PATH)
+        .send(buildIpnPayload(payment, { vnp_Amount: '180000000' }));
+
+      expect(response.status).toBe(400);
+      expect(response.body.error.code).toBe('VALIDATION_FAILED');
+      expect(response.body.error.details[0].field).toBe('vnp_Amount');
+      expect(payments[0]?.status).toBe(PaymentStatus.PENDING);
+      expect(booking?.status).toBe(BookingStatus.PENDING_PAYMENT);
+      expect(ticketEvents).toHaveLength(0);
+    });
+
+    it('treats vnp_ResponseCode=00 with non-00 vnp_TransactionStatus as FAILED and does not ticket', async () => {
+      const payment = seedPayment();
+      const response = await request(app)
+        .post(WEBHOOK_POST_PATH)
+        .send(
+          buildIpnPayload(payment, {
+            vnp_ResponseCode: '00',
+            vnp_TransactionStatus: '02',
+          }),
+        );
+
+      expect(response.status).toBe(200);
+      expect(response.body.data.bookingStatus).toBe(BookingStatus.PENDING_PAYMENT);
+      expect(payments[0]?.status).toBe(PaymentStatus.FAILED);
+      expect(ticketEvents).toHaveLength(0);
+      expect(audits[0]).toMatchObject({
+        action: 'PAYMENT_FAILED',
+        newValues: expect.objectContaining({
+          responseCode: '00',
+          transactionStatus: '02',
+        }),
+      });
+    });
+
+    it('rejects vnp_TmnCode mismatch with 401 UNAUTHORIZED', async () => {
+      const payment = seedPayment();
+      const response = await request(app)
+        .post(WEBHOOK_POST_PATH)
+        .send(buildIpnPayload(payment, { vnp_TmnCode: 'OTHER_TMN' }));
+
+      expect(response.status).toBe(401);
+      expect(response.body.error.code).toBe('UNAUTHORIZED');
+      expect(payments[0]?.status).toBe(PaymentStatus.PENDING);
+      expect(ticketEvents).toHaveLength(0);
+    });
   });
 
   describe('GET /api/v1/webhooks/payments/vnpay (VNPay IPN v2.1.0)', () => {
@@ -789,6 +1015,46 @@ describe('VNPay Sandbox payment initiation & IPN (BE-12)', () => {
       expect(response.body).toEqual({ RspCode: '00', Message: 'Confirm Success' });
       expect(booking?.status).toBe(BookingStatus.LATE_PAYMENT);
       expect(ticketEvents).toHaveLength(0);
+    });
+
+    it('accepts GET IPN containing empty query parameters signed per VNPay v2.1.0', async () => {
+      const payment = seedPayment();
+      const payload = buildIpnPayload(payment, {
+        vnp_ResponseCode: '24',
+        vnp_TransactionStatus: '02',
+        vnp_BankTranNo: '',
+      });
+
+      const response = await request(app).get(WEBHOOK_GET_PATH).query(payload);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ RspCode: '00', Message: 'Confirm Success' });
+      expect(payments[0]?.status).toBe(PaymentStatus.FAILED);
+      expect(booking?.status).toBe(BookingStatus.PENDING_PAYMENT);
+      expect(ticketEvents).toHaveLength(0);
+
+      // Subsequent SUCCESS callback on an already-finalized FAILED payment returns RspCode 02.
+      const retrySuccess = await request(app)
+        .get(WEBHOOK_GET_PATH)
+        .query(buildIpnPayload(payment, { vnp_ResponseCode: '00', vnp_TransactionStatus: '00' }));
+      expect(retrySuccess.status).toBe(200);
+      expect(retrySuccess.body).toEqual({ RspCode: '02', Message: 'Order already confirmed' });
+      expect(payments[0]?.status).toBe(PaymentStatus.FAILED);
+      expect(ticketEvents).toHaveLength(0);
+    });
+
+    it('returns HTTP 200 RspCode 99 when an unexpected database error occurs on GET IPN', async () => {
+      const payment = seedPayment();
+      vi.mocked(paymentRepository.findByTransactionRef).mockRejectedValueOnce(
+        new Error('DB connection lost'),
+      );
+
+      const response = await request(app)
+        .get(WEBHOOK_GET_PATH)
+        .query(buildIpnPayload(payment));
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({ RspCode: '99', Message: 'Unknown error' });
     });
   });
 });

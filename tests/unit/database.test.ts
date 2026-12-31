@@ -156,6 +156,7 @@ describe('parseEnv production fail-fast guardrails', () => {
   it('accepts explicit production secrets', () => {
     const parsed = parseEnv({
       NODE_ENV: 'production',
+      FRONTEND_URL: 'https://fbs-web.vn',
       ENCRYPTION_KEY: 'a'.repeat(64),
       DB_PASSWORD: 'strong-prod-password',
       JWT_ACCESS_SECRET: 'prod-access-secret-at-least-32-chars-long',
@@ -174,6 +175,7 @@ describe('parseEnv production fail-fast guardrails', () => {
   it('rejects default VNPay credentials and non-HTTPS payment URL in production', () => {
     const prodBase = {
       NODE_ENV: 'production',
+      FRONTEND_URL: 'https://fbs-web.vn',
       ENCRYPTION_KEY: 'a'.repeat(64),
       DB_PASSWORD: 'strong-prod-password',
       JWT_ACCESS_SECRET: 'prod-access-secret-at-least-32-chars-long',
@@ -195,6 +197,24 @@ describe('parseEnv production fail-fast guardrails', () => {
     expect(() =>
       parseEnv({ ...prodBase, VNPAY_PAYMENT_URL: 'http://sandbox.vnpayment.vn/paymentv2/vpcpay.html' }),
     ).toThrow(/VNPAY_PAYMENT_URL/);
+    expect(() =>
+      parseEnv({ ...prodBase, FRONTEND_URL: 'http://localhost:5173' }),
+    ).toThrow(/FRONTEND_URL/);
+    expect(() =>
+      parseEnv({ ...prodBase, PAYMENT_ALLOWED_RETURN_ORIGINS: 'not-a-url' }),
+    ).toThrow(/PAYMENT_ALLOWED_RETURN_ORIGINS/);
+    expect(() =>
+      parseEnv({ ...prodBase, PAYMENT_ALLOWED_RETURN_ORIGINS: 'https://user:pass@fbs-web.vn' }),
+    ).toThrow(/PAYMENT_ALLOWED_RETURN_ORIGINS/);
+    expect(() =>
+      parseEnv({ ...prodBase, PAYMENT_ALLOWED_RETURN_ORIGINS: 'http://fbs-web.vn' }),
+    ).toThrow(/PAYMENT_ALLOWED_RETURN_ORIGINS/);
+    expect(
+      parseEnv({
+        ...prodBase,
+        PAYMENT_ALLOWED_RETURN_ORIGINS: 'https://fbs-web.vn, https://m.fbs-web.vn',
+      }).PAYMENT_ALLOWED_RETURN_ORIGINS,
+    ).toBe('https://fbs-web.vn, https://m.fbs-web.vn');
   });
 
   it('parses DB_ALLOW_PUBLIC_KEY_RETRIEVAL boolean strings and rejects invalid values', () => {

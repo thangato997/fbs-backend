@@ -33,13 +33,60 @@ const httpUrlSchema = z
     }
   }, 'returnUrl must be a valid http(s) URL');
 
+const EMAIL_SCHEMA = z.string().trim().email().max(120);
+
+export function parseAllowedReturnOrigins(
+  rawAllowedOrigins: string | undefined,
+  frontendUrl: string,
+): Set<string> {
+  const origins = new Set<string>();
+  const candidates = [
+    frontendUrl,
+    ...(rawAllowedOrigins?.split(',').map((entry) => entry.trim()).filter(Boolean) ?? []),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed entries here; env.ts fails fast at startup.
+    }
+  }
+  return origins;
+}
+
+export function isAllowedReturnUrl(
+  rawUrl: string,
+  allowedOrigins: ReadonlySet<string>,
+  requireHttps: boolean,
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (requireHttps && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (parsed.username || parsed.password) {
+    return false;
+  }
+  return allowedOrigins.has(parsed.origin);
+}
+
 export const vatInvoiceSchema = z
   .object({
     required: z.boolean(),
     taxCode: z.string().trim().max(20).optional(),
     companyName: z.string().trim().max(MAX_COMPANY_NAME_LENGTH).optional(),
     address: z.string().trim().max(500).optional(),
-    email: z.string().trim().email().max(120).optional(),
+    email: z.string().trim().max(120).optional(),
   })
   .superRefine((value, ctx) => {
     if (!value.required) {
@@ -66,11 +113,11 @@ export const vatInvoiceSchema = z
         message: 'Address is required when a VAT invoice is requested',
       });
     }
-    if (!value.email) {
+    if (!value.email || !EMAIL_SCHEMA.safeParse(value.email).success) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['email'],
-        message: 'Email is required when a VAT invoice is requested',
+        message: 'A valid email is required when a VAT invoice is requested',
       });
     }
   });

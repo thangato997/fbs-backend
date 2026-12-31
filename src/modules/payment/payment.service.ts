@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Decimal } from 'decimal.js';
 import { Transaction, UniqueConstraintError } from 'sequelize';
 import { env } from '../../config/env.js';
@@ -24,7 +24,11 @@ import {
 import { AppError } from '../common/apiResponse.js';
 import type { Clock } from '../flight/flight-common.js';
 import type { SupportedLocale } from '../flight/flight-search.timezone.js';
-import type { InitiatePaymentInput } from './payment.schema.js';
+import {
+  isAllowedReturnUrl,
+  parseAllowedReturnOrigins,
+  type InitiatePaymentInput,
+} from './payment.schema.js';
 import {
   buildVnpayPaymentUrl,
   findMissingVnpayFields,
@@ -45,6 +49,8 @@ export interface VnpayConfig {
 export interface PaymentServiceOptions {
   clock?: Clock;
   vnpayConfig?: VnpayConfig;
+  allowedReturnOrigins?: string[];
+  requireHttpsReturnUrl?: boolean;
 }
 
 export interface InitiatePaymentContext {
@@ -122,6 +128,7 @@ interface WebhookTransactionArgs {
   bookingId: number;
   gatewayTransId: string | null;
   responseCode: string;
+  transactionStatus: string | null;
   rawCallback: Record<string, string>;
   ipAddress: string | null;
   now: Date;
@@ -131,6 +138,7 @@ interface ApplyWebhookTransactionArgs {
   initialPayment: Payment;
   rawAmount: string;
   responseCode: string;
+  transactionStatus: string | null;
   gatewayTransId: string | null;
   rawCallback: Record<string, string>;
   ipAddress: string | null;
@@ -157,12 +165,45 @@ function buildValidationError(field: string, reason: string): AppError {
   });
 }
 
+function buildBookingNotFoundError(reason: string): AppError {
+  return new AppError({
+    statusCode: 400,
+    code: 'BOOKING_NOT_FOUND',
+    details: [{ field: 'bookingId', reason }],
+  });
+}
+
 function buildInvalidBookingStateError(reason: string): AppError {
   return new AppError({
     statusCode: 409,
     code: 'VALIDATION_FAILED',
     details: [{ field: 'bookingId', reason }],
   });
+}
+
+function buildPaymentRequestFingerprint(input: InitiatePaymentInput): string {
+  const vatInvoice =
+    input.vatInvoice === undefined
+      ? null
+      : input.vatInvoice.required
+        ? {
+            required: true,
+            taxCode: input.vatInvoice.taxCode ?? null,
+            companyName: input.vatInvoice.companyName ?? null,
+            address: input.vatInvoice.address ?? null,
+            email: input.vatInvoice.email ?? null,
+          }
+        : { required: false };
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        bookingId: input.bookingId,
+        paymentMethod: input.paymentMethod,
+        returnUrl: input.returnUrl,
+        vatInvoice,
+      }),
+    )
+    .digest('hex');
 }
 
 function isIdempotencyKeyViolation(error: unknown): boolean {
@@ -258,10 +299,28 @@ function buildProcessedResult(
 export class PaymentService {
   private readonly clock: Clock;
   private readonly vnpayConfig: VnpayConfig;
+  private readonly allowedReturnOrigins: ReadonlySet<string>;
+  private readonly requireHttpsReturnUrl: boolean;
 
   constructor(options: PaymentServiceOptions = {}) {
     this.clock = options.clock ?? (() => new Date());
     this.vnpayConfig = options.vnpayConfig ?? loadVnpayConfig();
+    this.allowedReturnOrigins =
+      options.allowedReturnOrigins !== undefined
+        ? new Set(
+            options.allowedReturnOrigins
+              .map((entry) => {
+                try {
+                  return new URL(entry).origin;
+                } catch {
+                  return null;
+                }
+              })
+              .filter((origin): origin is string => origin !== null),
+          )
+        : parseAllowedReturnOrigins(env.PAYMENT_ALLOWED_RETURN_ORIGINS, env.FRONTEND_URL);
+    this.requireHttpsReturnUrl =
+      options.requireHttpsReturnUrl ?? env.NODE_ENV === 'production';
   }
 
   async initiatePayment(context: InitiatePaymentContext): Promise<InitiatePaymentDataDto> {
@@ -278,6 +337,15 @@ export class PaymentService {
       );
     }
 
+    if (
+      !isAllowedReturnUrl(input.returnUrl, this.allowedReturnOrigins, this.requireHttpsReturnUrl)
+    ) {
+      throw buildValidationError(
+        'returnUrl',
+        i18next.t('payment.errors.returnUrlNotAllowed', { lng: locale }),
+      );
+    }
+
     const existing = await paymentRepository.findByIdempotencyKey(idempotencyKey);
     if (existing) {
       return this.replayInitiation(existing, context, now);
@@ -290,8 +358,7 @@ export class PaymentService {
         async (transaction) => {
           const booking = await bookingRepository.findByIdForUpdate(input.bookingId, transaction);
           if (!booking) {
-            throw buildValidationError(
-              'bookingId',
+            throw buildBookingNotFoundError(
               i18next.t('payment.errors.bookingNotFound', {
                 lng: locale,
                 bookingId: input.bookingId,
@@ -304,25 +371,32 @@ export class PaymentService {
             { transaction },
           );
           if (existingInTransaction) {
-            this.assertIdempotencyMatches(existingInTransaction, input);
+            await this.assertIdempotencyMatches(existingInTransaction, input, transaction);
+            if (existingInTransaction.status === PaymentStatus.PENDING) {
+              this.assertBookingPayable(booking, now, locale);
+            }
             return { payment: existingInTransaction, booking };
           }
 
           this.assertBookingPayable(booking, now, locale);
 
-          const vatInvoiceInfo = buildVatInvoiceInfo(input);
-          if (vatInvoiceInfo) {
-            const updated = await bookingRepository.updateWhere(
-              { vatInvoiceInfo },
-              { id: toSafeId(booking.id) },
-              { transaction },
-            );
-            if (updated !== 1) {
-              throw new Error(
-                `Booking ${String(booking.id)} VAT invoice information could not be updated`,
+          if (input.vatInvoice !== undefined) {
+            const vatInvoiceInfo = buildVatInvoiceInfo(input);
+            const shouldUpdate =
+              vatInvoiceInfo !== null || booking.vatInvoiceInfo !== null;
+            if (shouldUpdate) {
+              const updated = await bookingRepository.updateWhere(
+                { vatInvoiceInfo },
+                { id: toSafeId(booking.id) },
+                { transaction },
               );
+              if (updated !== 1) {
+                throw new Error(
+                  `Booking ${String(booking.id)} VAT invoice information could not be updated`,
+                );
+              }
+              booking.vatInvoiceInfo = vatInvoiceInfo;
             }
-            booking.vatInvoiceInfo = vatInvoiceInfo;
           }
 
           const transactionRef = generateTransactionRef(booking.bookingCode);
@@ -360,6 +434,8 @@ export class PaymentService {
                 transactionRef,
                 amount: toVndNumber(payment.amount),
                 status: PaymentStatus.PENDING,
+                returnUrl: input.returnUrl,
+                requestFingerprint: buildPaymentRequestFingerprint(input),
               },
               ipAddress: context.ipAddress,
             },
@@ -398,6 +474,15 @@ export class PaymentService {
       return { outcome: 'INVALID_SIGNATURE' };
     }
 
+    const providedTmnCode = (params.vnp_TmnCode ?? '').trim();
+    if (providedTmnCode && providedTmnCode !== this.vnpayConfig.tmnCode) {
+      logger.warn(
+        { ipAddress, transactionRef, source: context.source },
+        'VNPay webhook vnp_TmnCode mismatch',
+      );
+      return { outcome: 'INVALID_SIGNATURE' };
+    }
+
     const rawAmount = (params.vnp_Amount ?? '').trim();
     if (!/^\d+$/.test(rawAmount)) {
       logger.warn({ ipAddress, transactionRef }, 'VNPay webhook has a malformed vnp_Amount');
@@ -405,6 +490,8 @@ export class PaymentService {
     }
 
     const responseCode = (params.vnp_ResponseCode ?? '').trim();
+    const rawTransactionStatus = (params.vnp_TransactionStatus ?? '').trim();
+    const transactionStatus = rawTransactionStatus || null;
     const initialPayment = await paymentRepository.findByTransactionRef(transactionRef);
     if (!initialPayment) {
       return { outcome: 'ORDER_NOT_FOUND', transactionRef };
@@ -415,6 +502,7 @@ export class PaymentService {
       initialPayment,
       rawAmount,
       responseCode,
+      transactionStatus,
       gatewayTransId: truncateGatewayTransId(params.vnp_TransactionNo),
       rawCallback: { ...params },
       ipAddress,
@@ -475,15 +563,16 @@ export class PaymentService {
         }
 
         const callbackAmount = new Decimal(args.rawAmount).dividedBy(100);
-        if (!callbackAmount.eq(new Decimal(booking.grandTotal))) {
+        if (
+          !callbackAmount.eq(new Decimal(payment.amount)) ||
+          !callbackAmount.eq(new Decimal(booking.grandTotal))
+        ) {
           return { kind: 'invalid_amount' };
         }
 
         const currentPaymentStatus = payment.status;
-        const isDuplicate =
-          currentPaymentStatus === PaymentStatus.SUCCESS ||
-          currentPaymentStatus === PaymentStatus.REFUNDED ||
-          (currentPaymentStatus === PaymentStatus.FAILED && args.responseCode !== '00');
+        // Once a payment leaves PENDING (SUCCESS, FAILED, REFUNDED), treat subsequent IPNs as already confirmed (RspCode 02).
+        const isDuplicate = currentPaymentStatus !== PaymentStatus.PENDING;
         if (isDuplicate) {
           return buildProcessedResult(payment.transactionRef, bookingId, {
             bookingStatus: booking.status,
@@ -501,11 +590,15 @@ export class PaymentService {
           bookingId,
           gatewayTransId: args.gatewayTransId,
           responseCode: args.responseCode,
+          transactionStatus: args.transactionStatus,
           rawCallback: args.rawCallback,
           ipAddress: args.ipAddress,
           now: args.now,
         };
-        if (args.responseCode === '00') {
+        const isSuccess =
+          args.responseCode === '00' &&
+          (args.transactionStatus === null || args.transactionStatus === '00');
+        if (isSuccess) {
           return this.applySuccessfulWebhook(transactionArgs);
         }
         return this.applyFailedWebhook(transactionArgs);
@@ -521,6 +614,7 @@ export class PaymentService {
       bookingId,
       gatewayTransId,
       responseCode,
+      transactionStatus,
       rawCallback,
       ipAddress,
       now,
@@ -558,6 +652,7 @@ export class PaymentService {
           amount: toVndNumber(booking.grandTotal),
           paidAt: now.toISOString(),
           responseCode,
+          transactionStatus,
         },
         ipAddress,
       },
@@ -630,6 +725,7 @@ export class PaymentService {
       bookingId,
       gatewayTransId,
       responseCode,
+      transactionStatus,
       rawCallback,
       ipAddress,
     } = args;
@@ -662,6 +758,7 @@ export class PaymentService {
           transactionRef,
           gatewayTransId,
           responseCode,
+          transactionStatus,
         },
         ipAddress,
       },
@@ -677,11 +774,30 @@ export class PaymentService {
     });
   }
 
-  private assertIdempotencyMatches(payment: Payment, input: InitiatePaymentInput): void {
+  private async assertIdempotencyMatches(
+    payment: Payment,
+    input: InitiatePaymentInput,
+    transaction?: Transaction,
+  ): Promise<void> {
     if (
       toSafeId(payment.bookingId) !== input.bookingId ||
       payment.paymentGateway !== input.paymentMethod
     ) {
+      throw new AppError({ statusCode: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    }
+    const audits = await auditLogRepository.findByEntity('payments', toSafeId(payment.id), {
+      transaction,
+    });
+    const initiated = audits.find((entry) => entry.action === 'PAYMENT_INITIATED');
+    const storedFingerprint = initiated?.newValues?.requestFingerprint;
+    if (typeof storedFingerprint === 'string') {
+      if (storedFingerprint !== buildPaymentRequestFingerprint(input)) {
+        throw new AppError({ statusCode: 409, code: 'IDEMPOTENCY_CONFLICT' });
+      }
+      return;
+    }
+    const storedReturnUrl = initiated?.newValues?.returnUrl;
+    if (typeof storedReturnUrl === 'string' && storedReturnUrl !== input.returnUrl) {
       throw new AppError({ statusCode: 409, code: 'IDEMPOTENCY_CONFLICT' });
     }
   }
@@ -712,16 +828,18 @@ export class PaymentService {
     context: InitiatePaymentContext,
     now: Date,
   ): Promise<InitiatePaymentDataDto> {
-    this.assertIdempotencyMatches(payment, context.input);
     const booking = await bookingRepository.findById(toSafeId(payment.bookingId));
     if (!booking) {
-      throw buildValidationError(
-        'bookingId',
+      throw buildBookingNotFoundError(
         i18next.t('payment.errors.bookingNotFound', {
           lng: context.locale,
           bookingId: context.input.bookingId,
         }),
       );
+    }
+    await this.assertIdempotencyMatches(payment, context.input);
+    if (payment.status === PaymentStatus.PENDING) {
+      this.assertBookingPayable(booking, now, context.locale);
     }
     return this.toInitiatePaymentData(payment, booking, context, now);
   }

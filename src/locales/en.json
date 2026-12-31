@@ -89,7 +89,8 @@
       "missingWebhookField": "Missing required webhook field: {{field}}.",
       "invalidWebhookSignature": "Webhook signature is invalid.",
       "transactionNotFound": "Transaction {{transactionRef}} was not found.",
-      "amountMismatch": "Payment amount does not match the booking grand total."
+      "amountMismatch": "Payment amount does not match the booking grand total.",
+      "returnUrlNotAllowed": "The returnUrl origin is not allowed."
     }
   },
   "member": {

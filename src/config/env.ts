@@ -69,6 +69,10 @@ const envSchema = z
     VNPAY_TMN_CODE: z.string().trim().min(1).max(32).default(DEV_DEFAULT_VNPAY_TMN_CODE),
     VNPAY_HASH_SECRET: z.string().min(16).default(DEV_DEFAULT_VNPAY_HASH_SECRET),
     VNPAY_PAYMENT_URL: z.string().url().default(DEFAULT_VNPAY_PAYMENT_URL),
+    PAYMENT_ALLOWED_RETURN_ORIGINS: z.preprocess(
+      (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+      z.string().trim().optional(),
+    ),
   })
   .superRefine((val, ctx) => {
     if (val.NODE_ENV === 'production') {
@@ -156,6 +160,44 @@ const envSchema = z
           path: ['VNPAY_PAYMENT_URL'],
           message: 'Production VNPAY_PAYMENT_URL must use HTTPS',
         });
+      }
+      if (!val.FRONTEND_URL.startsWith('https://')) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['FRONTEND_URL'],
+          message: 'Production FRONTEND_URL must use HTTPS',
+        });
+      }
+    }
+    if (val.PAYMENT_ALLOWED_RETURN_ORIGINS !== undefined) {
+      const entries = val.PAYMENT_ALLOWED_RETURN_ORIGINS.split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      for (const entry of entries) {
+        let parsedUrl: URL | null = null;
+        try {
+          parsedUrl = new URL(entry);
+        } catch {
+          parsedUrl = null;
+        }
+        if (
+          !parsedUrl ||
+          (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') ||
+          parsedUrl.username ||
+          parsedUrl.password
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['PAYMENT_ALLOWED_RETURN_ORIGINS'],
+            message: `Invalid return origin URL: ${entry}`,
+          });
+        } else if (val.NODE_ENV === 'production' && parsedUrl.protocol !== 'https:') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['PAYMENT_ALLOWED_RETURN_ORIGINS'],
+            message: `Production PAYMENT_ALLOWED_RETURN_ORIGINS entries must use HTTPS: ${entry}`,
+          });
+        }
       }
     }
   })

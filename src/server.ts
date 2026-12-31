@@ -4,6 +4,7 @@ import { logger } from './config/logger.js';
 import { closeRedis } from './config/redis.js';
 import { closeDatabase } from './database/sequelize.js';
 import { bookingExpirationJob } from './modules/booking/booking-expiration.job.js';
+import { drainBookingEvents } from './modules/booking/booking.events.js';
 
 const app = createApp();
 
@@ -23,6 +24,11 @@ async function cleanupResources(stopJobResult: Promise<unknown>): Promise<unknow
   const stopError = await stopJobResult;
   if (stopError !== null) {
     errors.push(stopError);
+  }
+  try {
+    await drainBookingEvents();
+  } catch (err) {
+    errors.push(err);
   }
   try {
     await closeDatabase();

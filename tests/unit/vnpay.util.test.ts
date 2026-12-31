@@ -34,6 +34,25 @@ describe('VNPay v2.1.0 signing utilities (BE-12)', () => {
     expect(signVnpayParams(params, SECRET)).toBe(expected);
   });
 
+  it('excludes empty string parameters from signData and signature verification', () => {
+    const withEmpty = {
+      vnp_TxnRef: 'VX8K9PABC',
+      vnp_Amount: '203000000',
+      vnp_ResponseCode: '24',
+      vnp_BankTranNo: '',
+      vnp_CardType: '',
+    };
+    const withoutEmpty = {
+      vnp_TxnRef: 'VX8K9PABC',
+      vnp_Amount: '203000000',
+      vnp_ResponseCode: '24',
+    };
+
+    expect(buildVnpaySignData(withEmpty)).toBe(buildVnpaySignData(withoutEmpty));
+    const hash = signVnpayParams(withoutEmpty, SECRET);
+    expect(verifyVnpaySignature(withEmpty, hash, SECRET)).toBe(true);
+  });
+
   it('verifies signatures timing-safely and rejects tampered payloads or malformed hashes', () => {
     const params = {
       vnp_TxnRef: 'VX8K9PABC',

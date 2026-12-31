@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   gatewayParamSchema,
   initiatePaymentSchema,
+  isAllowedReturnUrl,
+  parseAllowedReturnOrigins,
 } from '../../src/modules/payment/payment.schema.js';
 
 describe('payment schemas (BE-12)', () => {
@@ -63,5 +65,44 @@ describe('payment schemas (BE-12)', () => {
   it('validates webhook gateway path parameters against the OpenAPI enum', () => {
     expect(gatewayParamSchema.parse({ gateway: 'vnpay' })).toEqual({ gateway: 'vnpay' });
     expect(gatewayParamSchema.safeParse({ gateway: 'paypal' }).success).toBe(false);
+  });
+
+  it('allows empty optional VAT fields when required=false', () => {
+    const parsed = initiatePaymentSchema.parse({
+      ...validBody,
+      vatInvoice: { required: false, taxCode: '', companyName: '', address: '', email: '' },
+    });
+    expect(parsed.vatInvoice?.required).toBe(false);
+  });
+
+  it('rejects invalid email when VAT invoice required=true', () => {
+    const result = initiatePaymentSchema.safeParse({
+      ...validBody,
+      vatInvoice: {
+        required: true,
+        taxCode: '0312456789',
+        companyName: 'ABC',
+        address: '123 Street',
+        email: 'not-an-email',
+      },
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues.map((issue) => issue.path.join('.'))).toContain('vatInvoice.email');
+    }
+  });
+
+  it('enforces allowed returnUrl origins and optional HTTPS requirement', () => {
+    const allowed = parseAllowedReturnOrigins(
+      'https://m.fbs-web.vn, http://localhost:5173',
+      'https://fbs-web.vn',
+    );
+    expect(isAllowedReturnUrl('https://fbs-web.vn/booking/result/VX8K9P', allowed, true)).toBe(true);
+    expect(isAllowedReturnUrl('https://m.fbs-web.vn/result', allowed, true)).toBe(true);
+    expect(isAllowedReturnUrl('http://localhost:5173/result', allowed, false)).toBe(true);
+    expect(isAllowedReturnUrl('http://localhost:5173/result', allowed, true)).toBe(false);
+    expect(isAllowedReturnUrl('https://evil.example/steal', allowed, false)).toBe(false);
+    expect(isAllowedReturnUrl('https://user:pass@fbs-web.vn/result', allowed, true)).toBe(false);
+    expect(isAllowedReturnUrl('javascript:alert(1)', allowed, false)).toBe(false);
   });
 });

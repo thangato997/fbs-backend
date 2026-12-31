@@ -28,7 +28,12 @@ function sanitizeParams(params: VnpayParams): Record<string, string> {
     if (value === undefined || value === null) {
       continue;
     }
-    result[key] = String(value);
+    const stringValue = String(value);
+    // VNPay v2.1.0 excludes empty-string parameters when building vnp_SecureHash.
+    if (stringValue === '') {
+      continue;
+    }
+    result[key] = stringValue;
   }
   return result;
 }

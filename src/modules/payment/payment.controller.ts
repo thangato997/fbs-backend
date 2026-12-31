@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import { i18next } from '../../config/i18n.js';
+import { logger } from '../../config/logger.js';
 import { AppError, sendSuccess } from '../common/apiResponse.js';
 import { isIdempotencyKeyValid } from '../common/idempotency.js';
 import { resolveRequestLocale } from '../flight/flight-common.js';
@@ -87,13 +88,18 @@ export class PaymentController {
    * VNPay expects HTTP 200 with { RspCode, Message } for every outcome, including bad signatures.
    */
   async handleVnpayIpnGet(req: Request, res: Response): Promise<void> {
-    const params = normalizeVnpayParams(req.query);
-    const result = await this.paymentService.processVnpayWebhook({
-      params,
-      ipAddress: req.ip ?? null,
-      source: 'GET',
-    });
-    res.status(200).json(mapVnpayIpnResponse(result));
+    try {
+      const params = normalizeVnpayParams(req.query);
+      const result = await this.paymentService.processVnpayWebhook({
+        params,
+        ipAddress: req.ip ?? null,
+        source: 'GET',
+      });
+      res.status(200).json(mapVnpayIpnResponse(result));
+    } catch (error) {
+      logger.error({ err: error, requestId: req.requestId }, 'Unhandled error in VNPay GET IPN');
+      res.status(200).json({ RspCode: '99', Message: 'Unknown error' });
+    }
   }
 
   async handlePaymentWebhook(req: Request, res: Response): Promise<void> {

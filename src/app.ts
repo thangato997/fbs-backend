@@ -20,10 +20,15 @@ import {
   type MvpFlightPricingConfig,
 } from './modules/flight/index.js';
 import { memberRouter } from './modules/member/index.js';
-import { paymentWebhookRouter, publicPaymentRouter } from './modules/payment/index.js';
+import {
+  createPaymentWebhookRouter,
+  createPublicPaymentRouter,
+  PaymentService,
+} from './modules/payment/index.js';
 
 export interface CreateAppOptions {
   flightPricingConfig?: MvpFlightPricingConfig;
+  paymentService?: PaymentService;
 }
 
 export function createApp(options?: CreateAppOptions): Express {
@@ -61,8 +66,9 @@ export function createApp(options?: CreateAppOptions): Express {
     '/public/bookings',
     createBookingRouter({ pricingConfig: options?.flightPricingConfig }),
   );
-  apiV1.use('/public/payments', publicPaymentRouter);
-  apiV1.use('/webhooks/payments', paymentWebhookRouter);
+  const paymentService = options?.paymentService ?? new PaymentService();
+  apiV1.use('/public/payments', createPublicPaymentRouter({ paymentService }));
+  apiV1.use('/webhooks/payments', createPaymentWebhookRouter({ paymentService }));
   apiV1.use('/admin', authenticateJwt, adminRouter);
 
   app.use('/api/v1', apiV1);
