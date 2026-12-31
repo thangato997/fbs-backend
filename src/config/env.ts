@@ -7,6 +7,9 @@ const DEV_DEFAULT_ENCRYPTION_KEY =
   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 const DEV_DEFAULT_JWT_ACCESS_SECRET = 'dev-fbs-jwt-access-secret-change-in-production-32chars';
 const DEV_DEFAULT_JWT_REFRESH_SECRET = 'dev-fbs-jwt-refresh-secret-change-in-production-32chars';
+const DEV_DEFAULT_VNPAY_TMN_CODE = 'FBSDEV01';
+const DEV_DEFAULT_VNPAY_HASH_SECRET = 'dev-fbs-vnpay-hash-secret-change-in-production-32chars';
+const DEFAULT_VNPAY_PAYMENT_URL = 'https://sandbox.vnpayment.vn/paymentv2/vpcpay.html';
 const NON_NEGATIVE_DECIMAL_PATTERN = /^\d+(?:\.\d+)?$/;
 
 const envSchema = z
@@ -63,6 +66,13 @@ const envSchema = z
         'FLIGHT_MVP_SERVICE_FEE_VND must be a valid non-negative decimal string',
       )
       .optional(),
+    VNPAY_TMN_CODE: z.string().trim().min(1).max(32).default(DEV_DEFAULT_VNPAY_TMN_CODE),
+    VNPAY_HASH_SECRET: z.string().min(16).default(DEV_DEFAULT_VNPAY_HASH_SECRET),
+    VNPAY_PAYMENT_URL: z.string().url().default(DEFAULT_VNPAY_PAYMENT_URL),
+    PAYMENT_ALLOWED_RETURN_ORIGINS: z.preprocess(
+      (val) => (typeof val === 'string' && val.trim() === '' ? undefined : val),
+      z.string().trim().optional(),
+    ),
   })
   .superRefine((val, ctx) => {
     if (val.NODE_ENV === 'production') {
@@ -126,6 +136,68 @@ const envSchema = z
           path: ['FLIGHT_MVP_SERVICE_FEE_VND'],
           message: 'Production must set an explicit non-negative FLIGHT_MVP_SERVICE_FEE_VND',
         });
+      }
+      if (val.VNPAY_TMN_CODE === DEV_DEFAULT_VNPAY_TMN_CODE) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VNPAY_TMN_CODE'],
+          message: 'Production must set an explicit VNPAY_TMN_CODE',
+        });
+      }
+      if (
+        val.VNPAY_HASH_SECRET === DEV_DEFAULT_VNPAY_HASH_SECRET ||
+        val.VNPAY_HASH_SECRET.length < 32
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VNPAY_HASH_SECRET'],
+          message: 'Production must set a non-default VNPAY_HASH_SECRET (>= 32 chars)',
+        });
+      }
+      if (!val.VNPAY_PAYMENT_URL.startsWith('https://')) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['VNPAY_PAYMENT_URL'],
+          message: 'Production VNPAY_PAYMENT_URL must use HTTPS',
+        });
+      }
+      if (!val.FRONTEND_URL.startsWith('https://')) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['FRONTEND_URL'],
+          message: 'Production FRONTEND_URL must use HTTPS',
+        });
+      }
+    }
+    if (val.PAYMENT_ALLOWED_RETURN_ORIGINS !== undefined) {
+      const entries = val.PAYMENT_ALLOWED_RETURN_ORIGINS.split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean);
+      for (const entry of entries) {
+        let parsedUrl: URL | null = null;
+        try {
+          parsedUrl = new URL(entry);
+        } catch {
+          parsedUrl = null;
+        }
+        if (
+          !parsedUrl ||
+          (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') ||
+          parsedUrl.username ||
+          parsedUrl.password
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['PAYMENT_ALLOWED_RETURN_ORIGINS'],
+            message: `Invalid return origin URL: ${entry}`,
+          });
+        } else if (val.NODE_ENV === 'production' && parsedUrl.protocol !== 'https:') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['PAYMENT_ALLOWED_RETURN_ORIGINS'],
+            message: `Production PAYMENT_ALLOWED_RETURN_ORIGINS entries must use HTTPS: ${entry}`,
+          });
+        }
       }
     }
   })

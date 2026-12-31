@@ -39,11 +39,14 @@ function expectAppError(
 function buildProdEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
     NODE_ENV: 'production',
+    FRONTEND_URL: 'https://fbs-web.vn',
     ENCRYPTION_KEY: 'a'.repeat(64),
     DB_PASSWORD: 'strong-prod-password',
     JWT_ACCESS_SECRET: 'prod-access-secret-value-at-least-32-chars',
     JWT_REFRESH_SECRET: 'prod-refresh-secret-value-at-least-32-chars',
     FLIGHT_MVP_SERVICE_FEE_VND: '0',
+    VNPAY_TMN_CODE: 'PRODTMN01',
+    VNPAY_HASH_SECRET: 'prod-vnpay-hash-secret-at-least-32-chars',
     ...overrides,
   };
 }

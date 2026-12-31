@@ -77,6 +77,22 @@
       "infantCapacityExceeded": "The number of infants on flight {{flightNumber}} exceeds the limit of {{max}} (10% of aircraft capacity, BR-02)."
     }
   },
+  "payment": {
+    "errors": {
+      "idempotencyKeyRequired": "The Idempotency-Key header (UUIDv4) is required.",
+      "idempotencyKeyInvalid": "The Idempotency-Key header must be a valid UUIDv4.",
+      "unsupportedPaymentMethod": "Payment method {{method}} is not supported yet. Please select VNPAY_QR, NAPAS_ATM or CARD_INTL.",
+      "bookingNotFound": "Booking {{bookingId}} was not found.",
+      "bookingNotPayable": "Booking is not in PENDING_PAYMENT status.",
+      "invalidBookingAmount": "Booking has an invalid payable amount.",
+      "gatewayNotSupported": "Payment gateway {{gateway}} is not supported yet.",
+      "missingWebhookField": "Missing required webhook field: {{field}}.",
+      "invalidWebhookSignature": "Webhook signature is invalid.",
+      "transactionNotFound": "Transaction {{transactionRef}} was not found.",
+      "amountMismatch": "Payment amount does not match the booking grand total.",
+      "returnUrlNotAllowed": "The returnUrl origin is not allowed."
+    }
+  },
   "member": {
     "bookingStatus": {
       "DRAFT": "Draft",

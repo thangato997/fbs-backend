@@ -1,10 +1,10 @@
 import type { Request, Response } from 'express';
 import { i18next } from '../../config/i18n.js';
 import { sendSuccess } from '../common/apiResponse.js';
+import { isIdempotencyKeyValid } from '../common/idempotency.js';
 import { resolveRequestLocale } from '../flight/flight-common.js';
 import type { SupportedLocale } from '../flight/flight-search.timezone.js';
 import type { CreateBookingInput } from './booking.schema.js';
-import { isIdempotencyKeyValid } from './booking.schema.js';
 import { type BookingService } from './booking.service.js';
 import { buildValidationError } from './booking.validation.js';
 
