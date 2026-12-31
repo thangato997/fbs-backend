@@ -112,6 +112,8 @@ describe('POST /api/v1/public/flights/search', () => {
       DB_PASSWORD: 'strong-prod-password',
       JWT_ACCESS_SECRET: 'prod-access-secret-value-at-least-32-chars',
       JWT_REFRESH_SECRET: 'prod-refresh-secret-value-at-least-32-chars',
+      VNPAY_TMN_CODE: 'PRODTMN01',
+      VNPAY_HASH_SECRET: 'prod-vnpay-hash-secret-at-least-32-chars',
     };
     expect(() => parseEnv(prodBase)).toThrow(/FLIGHT_MVP_SERVICE_FEE_VND/);
     expect(parseEnv({ ...prodBase, FLIGHT_MVP_SERVICE_FEE_VND: '0' }).FLIGHT_MVP_SERVICE_FEE_VND).toBe('0');

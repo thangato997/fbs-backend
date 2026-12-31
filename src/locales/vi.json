@@ -77,6 +77,21 @@
       "infantCapacityExceeded": "Số lượng em bé trên chuyến bay {{flightNumber}} vượt quá giới hạn tối đa {{max}} (10% sức chứa tàu bay, BR-02)."
     }
   },
+  "payment": {
+    "errors": {
+      "idempotencyKeyRequired": "Thiếu header Idempotency-Key (UUIDv4).",
+      "idempotencyKeyInvalid": "Header Idempotency-Key phải là UUIDv4 hợp lệ.",
+      "unsupportedPaymentMethod": "Phương thức thanh toán {{method}} chưa được hỗ trợ. Vui lòng chọn VNPAY_QR, NAPAS_ATM hoặc CARD_INTL.",
+      "bookingNotFound": "Không tìm thấy đơn đặt chỗ {{bookingId}}.",
+      "bookingNotPayable": "Đơn đặt chỗ không ở trạng thái chờ thanh toán (PENDING_PAYMENT).",
+      "invalidBookingAmount": "Đơn đặt chỗ có số tiền thanh toán không hợp lệ.",
+      "gatewayNotSupported": "Cổng thanh toán {{gateway}} chưa được hỗ trợ.",
+      "missingWebhookField": "Thiếu trường bắt buộc trong webhook: {{field}}.",
+      "invalidWebhookSignature": "Chữ ký webhook không hợp lệ.",
+      "transactionNotFound": "Không tìm thấy giao dịch {{transactionRef}}.",
+      "amountMismatch": "Số tiền thanh toán không khớp với tổng tiền đơn hàng."
+    }
+  },
   "member": {
     "bookingStatus": {
       "DRAFT": "Bản nháp",

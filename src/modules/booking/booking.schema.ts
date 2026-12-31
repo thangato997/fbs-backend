@@ -8,15 +8,10 @@ export type BookingPassengerTitle = (typeof PASSENGER_TITLES)[number];
 const MAX_SAFE_ID = Number.MAX_SAFE_INTEGER;
 const MAX_SEATED_PASSENGERS = 9;
 const MAX_TOTAL_PASSENGERS = 18; // BR-03: up to 9 seated (ADT + CHD) + up to 9 INF (BR-02: INF <= ADT)
-const UUID_V4_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PASSENGER_NAME_PATTERN = /^[A-Z ]+$/;
 const NORMALIZED_VN_PHONE_REGEX = /^0[1-9]\d{8,9}$/;
 const E164_PHONE_REGEX = /^\+[1-9]\d{7,14}$/;
 const SEAT_NUMBER_PATTERN = /^[A-Z0-9]+$/;
-
-export function isIdempotencyKeyValid(value: string): boolean {
-  return UUID_V4_PATTERN.test(value);
-}
 
 function isValidDateOnly(value: string): boolean {
   const date = new Date(`${value}T00:00:00.000Z`);
